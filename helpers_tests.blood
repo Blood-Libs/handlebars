@@ -1,0 +1,358 @@
+/// Comprehensive tests for built-in helpers: if, unless, each, with, lookup, log, raw, eq/ne/gt/gte/lt/lte/and/or/not/len.
+namespace handlebars
+
+/// Helper provider exposing `range` and `point` helpers for derived-value `each` tests.
+priv layer DerivedTestHelpers: HelperProvider {
+    fn has_helper(name: str) -> bool {
+        name == "range" || name == "point"
+    }
+    fn call_helper(req: HelperCall) -> HelperOutcome fails { Error } {
+        if req.name == "range" {
+            let n: i64 = match req.param_value(0u64) {
+                .Some(.Int(k)) => k,
+                _ => fail Error.new(.InvalidParamType, "range expects int"),
+            }
+            let out: Vec<Value> = []
+            let i: i64 = 0i64
+            while i < n {
+                out.push(.Int(i))
+                i += 1i64
+            }
+            return .Value(.Array(move out))
+        }
+        if req.name == "point" {
+            let x: i64 = match req.param_value(0u64) { .Some(.Int(k)) => k, _ => 0i64 }
+            let y: i64 = match req.param_value(1u64) { .Some(.Int(k)) => k, _ => 0i64 }
+            let b = Value.object()
+            b.set("x", .Int(x))
+            b.set("y", .Int(y))
+            return .Value(b.build())
+        }
+        .NotFound
+    }
+}
+
+test "if and unless basic and context" {
+    let hbs = Registry.new()
+    hbs.register_template_string("t0", "{{#if this}}hello{{/if}}")?
+    hbs.register_template_string("t1", "{{#unless this}}hello{{else}}world{{/unless}}")?
+    assert hbs.render("t0", .Bool(true))? == "hello"
+    assert hbs.render("t1", .Bool(true))? == "world"
+    assert hbs.render("t0", .Bool(false))? == ""
+
+    let data = Value.parse_json("{\"a\":{\"b\":99,\"c\":{\"d\":true}}}")?
+    assert hbs.render_template("{{#if a.c.d}}hello {{a.b}}{{/if}}", data)? == "hello 99"
+    assert hbs.render_template("{{#with a}}{{#if c.d}}hello {{../a.b}}{{/if}}{{/with}}", data)? == "hello 99"
+}
+
+test "if else-if chains and includeZero" {
+    let hbs = Registry.new()
+    assert hbs.render_template_json("{{#if a}}1{{else if b}}2{{else}}0{{/if}}", "{\"d\":1}")? == "0"
+    assert hbs.render_template_json(
+        "{{#if a}}1{{else if b}}2{{else if c}}3{{else if d}}4{{else}}0{{/if}}",
+        "{\"c\":1,\"d\":1}",
+    )? == "3"
+    assert hbs.render_template_json(
+        "{{#if a}}1{{else if b}}2{{else if c}}3{{else if d}}4{{/if}}",
+        "{\"d\":1}",
+    )? == "4"
+    assert hbs.render_template_json(
+        "{{#if a}}1{{else if b}}2{{else if c}}3{{else if d}}4{{/if}}",
+        "{\"a\":1}",
+    )? == "1"
+
+    assert hbs.render_template_json("{{#if a}}1{{else}}0{{/if}}", "{\"a\":0}")? == "0"
+    assert hbs.render_template_json("{{#if a includeZero=true}}1{{else}}0{{/if}}", "{\"a\":0}")? == "1"
+    let nan_obj = Value.object()
+    nan_obj.set("a", .Float(0.0 / 0.0))
+    assert hbs.render_template("{{#if a includeZero=true}}1{{else}}0{{/if}}", nan_obj.build())? == "0"
+}
+
+test "if invisible line stripping" {
+    let hbs = Registry.new()
+    assert hbs.render_template_json("{{#if a}}\nyes\n{{/if}}\n", "{\"a\":true}")? == "yes\n"
+    assert hbs.render_template_json("{{#if a}}\r\nyes\r\n{{/if}}\r\n", "{\"a\":true}")? == "yes\r\n"
+    assert hbs.render_template_json("{{#if a}}x{{/if}}\ny", "{\"a\":true}")? == "x\ny"
+    assert hbs.render_template_json("{{#if a}}\nx\n{{^}}\ny\n{{/if}}\nz", "{\"a\":false}")? == "y\nz"
+    assert hbs.render_template_json(
+        "yes\n  {{#if true}}\n  foo\n  bar\n  {{/if}}\n  baz",
+        "{}",
+    )? == "yes\n  foo\n  bar\n  baz"
+    assert hbs.render_template_json(
+        "  {{#if true}}\n  foo\n  bar\n  {{/if}}\n  baz",
+        "{}",
+    )? == "  foo\n  bar\n  baz"
+}
+
+test "each arrays, objects, parent paths, and nested loops" {
+    let hbs = Registry.new()
+    assert hbs.render_template_json(
+        "{{#each this}}{{@first}}|{{@last}}|{{@index}}:{{this}}|{{/each}}",
+        "[1, 2, 3]",
+    )? == "true|false|0:1|false|false|1:2|false|true|2:3|"
+
+    assert hbs.render_template_json(
+        "{{#each this}}{{@first}}|{{@last}}|{{@key}}:{{this}}|{{@index}}|{{/each}}",
+        "{\"ftp\":21,\"gopher\":70,\"http\":80}",
+    )? == "true|false|ftp:21|0|false|false|gopher:70|1|false|true|http:80|2|"
+
+    assert hbs.render_template_json(
+        "{{#each a.c}} d={{d}} b={{../a.a}} {{/each}}",
+        "{\"a\":{\"a\":99,\"c\":[{\"d\":100},{\"d\":200}]}}",
+    )? == " d=100 b=99  d=200 b=99 "
+
+    assert hbs.render_template_json(
+        "{{#each a}}{{#each b}}{{d}}:{{../c}}{{/each}}{{/each}}",
+        "{\"a\":[{\"b\":[{\"d\":100}],\"c\":200}]}",
+    )? == "100:200"
+
+    assert hbs.render_template_json(
+        "{{#each b}}{{#if ../a}}{{#each this}}{{this}}{{/each}}{{/if}}{{/each}}",
+        "{\"a\":[{\"b\":true}],\"b\":[[1,2,3],[4,5]]}",
+    )? == "12345"
+
+    assert hbs.render_template_json("{{#each this.[0]}}{{this}}{{/each}}", "[[1,2,3]]")? == "123"
+    assert hbs.render_template_json("{{#each a}}{{this}}{{/each}} {{b}}", "{\"a\":[1,2,3,4],\"b\":\"good\"}")? == "1234 good"
+    assert hbs.render_template_json("{{#each a}}1{{else}}empty{{/each}}", "{\"a\":[]}")? == "empty"
+    assert hbs.render_template_json("{{#each a}}1{{else}}empty{{/each}}", "{\"b\":[]}")? == "empty"
+    assert hbs.render_template_json("{{#each list}}A{{else}}{{foo}}{{/each}}", "{\"list\":[],\"foo\":\"bar\"}")? == "bar"
+    assert hbs.render_template_json(
+        "{{#each list}}{{#each inner}}{{this}}{{/each}}{{foo}}{{/each}}",
+        "{\"list\":[{\"inner\":[],\"foo\":1},{\"inner\":[],\"foo\":2}]}",
+    )? == "12"
+    assert hbs.render_template_json(
+        "{{#each this}}each block{{else}}else block{{/each}}",
+        "\"strings aren't iterable\"",
+    )? == "else block"
+}
+
+test "each block params, unicode keys, empty key, and @level" {
+    let hbs = Registry.new()
+    assert hbs.render_template_json("{{#each a as |i|}}{{i}}{{/each}}", "{\"a\":[1,2,3,4,5]}")? == "12345"
+    assert hbs.render_template_json(
+        "{{#each this as |v k|}}{{#with k as |inner_k|}}{{inner_k}}{{/with}}:{{v}}|{{/each}}",
+        "{\"ftp\":21,\"http\":80}",
+    )? == "ftp:21|http:80|"
+    assert hbs.render_template_json(
+        "{{#each this as |v k|}}{{#with v as |inner_v|}}{{k}}:{{inner_v}}{{/with}}|{{/each}}",
+        "{\"ftp\":21,\"http\":80}",
+    )? == "ftp:21|http:80|"
+
+    // Empty key & unicode keys
+    let uk = hbs.render_template_json(
+        "{{#each this}}{{@key}}: {{this}}\n{{/each}}",
+        "{\"normal\":1,\"你好\":2,\"#special key\":3,\"😂\":4,\"me.dot.key\":5,\"\":6}",
+    )?
+    assert uk.contains("normal: 1\n")
+    assert uk.contains("你好: 2\n")
+    assert uk.contains("#special key: 3\n")
+    assert uk.contains("😂: 4\n")
+    assert uk.contains("me.dot.key: 5\n")
+    assert uk.contains(": 6\n")
+
+    // @level tracking across nested blocks
+    assert hbs.render_template_json(
+        "{{@level}}{{#each a}}-{{@level}}{{#each this}}({{@level}}){{/each}}{{/each}}",
+        "{\"a\":[[1]]}",
+    )? == "0-1(2)"
+
+    // Nested path up & block params from tests/block_context.rs
+    assert hbs.render_template_json(
+        "{{#each this as |b index|}}{{b.value}}{{#each this as |value key|}}:{{key}},{{/each}}{{/each}}",
+        "[{\"value\":11},{\"value\":22}]",
+    )? == "11:value,22:value,"
+    assert hbs.render_template_json(
+        "{{#each classes as |class|}}{{#each class.methods as |method|}}{{class.private}}|{{method.id}};{{/each}}{{/each}}",
+        "{\"classes\":[{\"methods\":[{\"id\":1},{\"id\":2}],\"private\":false},{\"methods\":[{\"id\":3},{\"id\":4}],\"private\":true}]}",
+    )? == "false|1;false|2;true|3;true|4;"
+    assert hbs.render_template_json(
+        "\n{{#each bar as |x|}}\n{{#each ../foo as |y|}}\n{{../../foo.0}}: {{../x}}\n{{/each}}\n{{/each}}\n",
+        "{\"foo\":[42],\"bar\":[1,2,3]}",
+    )? == "\n42: 1\n42: 2\n42: 3\n"
+}
+
+test "each derived arrays and objects from subexpressions" {
+    let hbs = Registry.new()
+    provide { DerivedTestHelpers } {
+        assert hbs.render_template_with_helpers("{{#each (range 3) as |i|}}{{i}}{{/each}}", .Int(0i64))? == "012"
+        assert hbs.render_template_with_helpers("{{#each (range 3)}}{{this}}{{/each}}", .Int(0i64))? == "012"
+        assert hbs.render_template_with_helpers("{{#each (point 0 1) as |i|}}{{i}}{{/each}}", .Int(0i64))? == "01"
+        assert hbs.render_template_with_helpers("{{#each (point 0 1)}}{{this}}{{/each}}", .Int(0i64))? == "01"
+    }
+}
+
+test "each strict mode and recursive partial walk" {
+    let hbs = Registry.new()
+    hbs.set_strict_mode(true)
+    assert hbs.render_template_json("{{#each a}}each{{/each}}", "{\"a\":[]}")? == ""
+    let e1: Result<str, Error> = try { hbs.render_template_json("{{#each data}}{{/each}}", "{}")? }
+    assert e1 is .Err(_)
+    let e2: Result<str, Error> = try { hbs.render_template_json("{{#each data}}{{/each}}", "{\"data\":24}")? }
+    assert e2 is .Err(_)
+    assert hbs.render_template_json("{{#each data}}{{else}}food{{/each}}", "{}")? == "food"
+    assert hbs.render_template_json("{{#each data}}{{else}}food{{/each}}", "{\"data\":24}")? == "food"
+
+    let reg = Registry.new()
+    reg.register_template_string(
+        "walk",
+        "({{#each this}}{{#if @key}}{{@key}}{{else}}{{@index}}{{/if}}: {{this}} {{> walk this}}, {{/each}})",
+    )?
+    let out = reg.render_json(
+        "walk",
+        "{\"array\":[42,{\"wow\":\"cool\"},[[]]],\"object\":{\"a\":{\"b\":\"c\",\"d\":[\"e\"]}},\"string\":\"hi\"}",
+    )?
+    assert out == "(array: [42, [object], [[]]] (0: 42 (), 1: [object] (wow: cool (), ), 2: [[]] (0: [] (), ), ), object: [object] (a: [object] (b: c (), d: [e] (0: e (), ), ), ), string: hi (), )"
+}
+
+test "with helper, block params, parent paths, and #592 local inheritance" {
+    let hbs = Registry.new()
+    let person = "{\"name\":\"Ning Sun\",\"age\":27,\"addr\":{\"city\":\"Beijing\",\"country\":\"China\"}}"
+    assert hbs.render_template_json("{{#with addr}}{{city}}{{/with}}", person)? == "Beijing"
+    assert hbs.render_template_json("{{#with notfound}}hello{{else}}world{{/with}}", person)? == "world"
+    assert hbs.render_template_json("{{#with addr/country}}{{this}}{{/with}}", person)? == "China"
+    assert hbs.render_template_json("{{#with addr as |a|}}{{a.city}}{{/with}}", person)? == "Beijing"
+    assert hbs.render_template_json("{{#with notfound as |c|}}hello{{else}}world{{/with}}", person)? == "world"
+
+    let people = "[{\"age\":27,\"addr\":{\"city\":\"Beijing\"}},{\"age\":28,\"addr\":{\"city\":\"Shanghai\"}}]"
+    assert hbs.render_template_json("{{#each this}}{{#with addr}}{{city}}{{/with}}{{/each}}", people)? == "BeijingShanghai"
+    assert hbs.render_template_json("{{#each this}}{{#with addr}}{{../age}}{{/with}}{{/each}}", people)? == "2728"
+    assert hbs.render_template_json("{{#each this}}{{#with addr}}{{@../index}}{{/with}}{{/each}}", people)? == "01"
+    assert hbs.render_template_json("{{#each this}}{{#with addr}}{{../@index}}{{/with}}{{/each}}", people)? == "01"
+
+    // Issue #592: `#with` inside `#each` inherits `@key`/`@index`
+    assert hbs.render_template_json(
+        "{{#each this}}{{#with this}}{{@key}}={{this}}|{{/with}}{{/each}}",
+        "{\"ftp\":21,\"http\":80}",
+    )? == "ftp=21|http=80|"
+    assert hbs.render_template_json(
+        "{{#each this}}{{#with this}}{{@index}}={{this}}|{{/with}}{{/each}}",
+        "[10,20]",
+    )? == "0=10|1=20|"
+
+    // Derived values and strict mode
+    assert hbs.render_template_json(
+        "{{#with (lookup a.b \"c\")}}{{this}}{{/with}}",
+        "{\"a\":{\"b\":{\"c\":\"d\"}}}",
+    )? == "d"
+    assert hbs.render_template_json(
+        "{{#with (lookup a \"b\")}}{{#with this}}{{c}}{{/with}}{{/with}}",
+        "{\"a\":{\"b\":{\"c\":\"d\"}}}",
+    )? == "d"
+
+    let strict_hbs = Registry.new()
+    strict_hbs.set_strict_mode(true)
+    let sw: Result<str, Error> = try { strict_hbs.render_template_json("{{#with name}}yes{{/with}}", "{}")? }
+    assert sw is .Err(_)
+    assert strict_hbs.render_template_json("{{#with name}}yes{{else}}no{{/with}}", "{}")? == "no"
+}
+
+test "lookup helper and coercion rules" {
+    let hbs = Registry.new()
+    let m = "{\"v1\":[1,2,3],\"v2\":[9,8,7]}"
+    assert hbs.render_template_json("{{#each v1}}{{lookup ../v2 @index}}{{/each}}", m)? == "987"
+    assert hbs.render_template_json("{{#each v1}}{{lookup ../v2 1}}{{/each}}", m)? == "888"
+    assert hbs.render_template_json("{{lookup kk \"a\"}}", "{\"kk\":{\"a\":\"world\"}}")? == "world"
+    assert hbs.render_template_json("{{lookup null 1}}", m)? == ""
+    assert hbs.render_template_json("{{lookup v1 3}}", m)? == ""
+
+    let err0: Result<str, Error> = try { hbs.render_template_json("{{lookup}}", m)? }
+    assert err0 is .Err(_)
+    let err1: Result<str, Error> = try { hbs.render_template_json("{{lookup v1}}", m)? }
+    assert err1 is .Err(_)
+
+    let data = "{\"arr\":[\"a\",\"b\",\"c\"],\"obj\":{\"0\":\"x\",\"1\":\"y\",\"1.5\":\"z\"},\"idx\":\"1\"}"
+    assert hbs.render_template_json("{{lookup arr \"1\"}}", data)? == "b"
+    assert hbs.render_template_json("{{lookup arr idx}}", data)? == "b"
+    assert hbs.render_template_json("{{lookup obj 1}}", data)? == "y"
+    assert hbs.render_template_json("{{lookup obj 1.5}}", data)? == "z"
+    assert hbs.render_template_json("{{#each arr}}{{lookup ../obj @index}}{{/each}}", data)? == "xy"
+    assert hbs.render_template_json("{{#each obj}}{{lookup ../arr @key}}{{/each}}", data)? == "ab"
+    assert hbs.render_template_json("{{lookup arr \"01\"}}", data)? == ""
+    assert hbs.render_template_json("{{lookup arr \"+1\"}}", data)? == ""
+    assert hbs.render_template_json("{{lookup arr \"-1\"}}", data)? == ""
+    assert hbs.render_template_json("{{lookup arr \"x\"}}", data)? == ""
+    assert hbs.render_template_json("{{lookup arr 1.5}}", data)? == ""
+    assert hbs.render_template_json("{{lookup obj true}}", data)? == ""
+
+    let sh = Registry.new()
+    sh.set_strict_mode(true)
+    let se1: Result<str, Error> = try { sh.render_template_json("{{lookup kk 1}}", "{\"kk\":[]}")? }
+    assert se1 is .Err(_)
+    assert sh.render_template_json("{{lookup kk 0}}", "{\"kk\":[null]}")? == ""
+    assert sh.render_template_json("{{lookup kk \"0\"}}", "{\"kk\":[null]}")? == ""
+    let se2: Result<str, Error> = try { sh.render_template_json("{{lookup kk \"01\"}}", "{\"kk\":[null]}")? }
+    assert se2 is .Err(_)
+}
+
+test "boolean, comparison, len, log, and raw helpers" {
+    let hbs = Registry.new()
+    // eq / ne
+    assert hbs.render_template("{{#if (eq 5 5)}}Y{{else}}N{{/if}}", .Null)? == "Y"
+    assert hbs.render_template("{{#if (eq 5 5.0)}}Y{{else}}N{{/if}}", .Null)? == "Y"
+    assert hbs.render_template("{{#if (eq 5 \"5\")}}Y{{else}}N{{/if}}", .Null)? == "N"
+    assert hbs.render_template("{{#if (eq [5] [5])}}Y{{else}}N{{/if}}", .Null)? == "Y"
+    assert hbs.render_template("{{#if (ne 5 6)}}Y{{else}}N{{/if}}", .Null)? == "Y"
+    assert hbs.render_template("{{#if (ne 5 5.0)}}Y{{else}}N{{/if}}", .Null)? == "N"
+
+    // gt / gte / lt / lte (ints, floats, strings, mixed, u64.MAX, bools)
+    assert hbs.render_template("{{#if (gt 5 3)}}Y{{else}}N{{/if}}", .Null)? == "Y"
+    assert hbs.render_template("{{#if (lt 9007199254740992 9007199254740993)}}Y{{else}}N{{/if}}", .Null)? == "Y"
+    assert hbs.render_template("{{#if (gt 53 \"35\")}}Y{{else}}N{{/if}}", .Null)? == "Y"
+    assert hbs.render_template("{{#if (lt \"-1.00\" 0)}}Y{{else}}N{{/if}}", .Null)? == "Y"
+    assert hbs.render_template("{{#if (gt 18446744073709551615 -1)}}Y{{else}}N{{/if}}", .Null)? == "Y"
+    assert hbs.render_template("{{#if (gt true false)}}Y{{else}}N{{/if}}", .Null)? == "Y"
+
+    // and / or / not
+    assert hbs.render_template("{{#if (or (gt 3 5) (gt 5 3))}}Y{{else}}N{{/if}}", .Null)? == "Y"
+    assert hbs.render_template("{{#if (and 1 2 3 4)}}Y{{else}}N{{/if}}", .Null)? == "Y"
+    assert hbs.render_template("{{#if (and 1 2 3 0)}}Y{{else}}N{{/if}}", .Null)? == "N"
+    assert hbs.render_template("{{#if (or [] [])}}Y{{else}}N{{/if}}", .Null)? == "N"
+    assert hbs.render_template("{{#if (or [1] [])}}Y{{else}}N{{/if}}", .Null)? == "Y"
+    assert hbs.render_template("{{#if (not [])}}Y{{else}}N{{/if}}", .Null)? == "Y"
+    assert hbs.render_template("{{#if (not (gt 5 3))}}Y{{else}}N{{/if}}", .Null)? == "N"
+
+    // Block form of comparison/boolean helpers
+    assert hbs.render_template("{{#eq 1 1}}OK{{else}}KO{{/eq}}", .Null)? == "OK"
+    assert hbs.render_template("{{#eq 1 3}}OK{{else}}KO{{/eq}}", .Null)? == "KO"
+    assert hbs.render_template("{{#gte 1 1}}OK{{else}}KO{{/gte}}", .Null)? == "OK"
+    assert hbs.render_template("{{#lte 2 1}}OK{{else}}KO{{/lte}}", .Null)? == "KO"
+    assert hbs.render_template("{{#and true true false}}OK{{else}}KO{{/and}}", .Null)? == "KO"
+    assert hbs.render_template("{{#or false true}}OK{{else}}KO{{/or}}", .Null)? == "OK"
+    assert hbs.render_template("{{#not false}}OK{{else}}KO{{/not}}", .Null)? == "OK"
+
+    // Non-block expression form
+    assert hbs.render_template("{{eq 1 1}} {{not true}}", .Null)? == "true false"
+
+    // len
+    assert hbs.render_template_json("{{len value}}", "{\"value\":[1,2,3]}")? == "3"
+    assert hbs.render_template_json("{{len value}}", "{\"value\":{\"a\":1,\"b\":2}}")? == "2"
+    assert hbs.render_template_json("{{len value}}", "{\"value\":\"tomcat\"}")? == "6"
+    assert hbs.render_template_json("{{len value}}", "{\"value\":3}")? == "0"
+
+    // log
+    assert hbs.render_template("{{log this level=\"warn\"}}", .Bool(true))? == ""
+    assert hbs.render_template("{{log this}}", .Bool(true))? == ""
+    let bad_log: Result<str, Error> = try { hbs.render_template("{{log this level=\"hello\"}}", .Bool(true))? }
+    assert bad_log is .Err(Error { kind: .InvalidLoggingLevel, .. })
+
+    // raw
+    assert hbs.render_template("a{{{{raw}}}}{{content}}{{else}}hello{{{{/raw}}}}", .Null)? == "a{{content}}{{else}}hello"
+}
+
+test "root variable and path up overflow" {
+    let hbs = Registry.new()
+    assert hbs.render_template_json(
+        "{{#each a}}{{@root/b}}: {{this}};{{/each}}",
+        "{\"a\":[1,2,3,4],\"b\":\"top\"}",
+    )? == "top: 1;top: 2;top: 3;top: 4;"
+    assert hbs.render_template_json(
+        "{{#with a}}{{#each @root}}{{@key}};{{/each}}{{/with}}",
+        "{\"a\":{\"x\":1},\"b\":\"top\"}",
+    )? == "a;b;"
+    assert hbs.render_template_json("{{#with a}}{{lookup @root \"b\"}}{{/with}}", "{\"a\":{\"x\":1},\"b\":\"top\"}")? == "top"
+    assert hbs.render_template("{{@root}}", .String("top"))? == "top"
+
+    // Walking past root returns missing (empty in non-strict, error in strict)
+    assert hbs.render_template_json("{{../name}}", "{\"name\":\"x\"}")? == ""
+    assert hbs.render_template_json("{{#with u}}{{../name}}|{{../../name}}{{/with}}", "{\"name\":\"x\",\"u\":{\"v\":2}}")? == "x|"
+}

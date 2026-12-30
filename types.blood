@@ -1,0 +1,239 @@
+/// Core types, errors, escape modes, and extensible `HelperProvider` service for `handlebars`.
+namespace handlebars
+
+/// Category of error produced while compiling or rendering a Handlebars template.
+@derive(Copy, Eq, Show)
+pub enum ErrorKind {
+    SyntaxError
+    UnclosedTag
+    MismatchingClosedHelper
+    MismatchingClosedDecorator
+    InvalidParam
+    InvalidJsonPath
+    TemplateNotFound
+    PartialNotFound
+    PartialBlockNotFound
+    CannotIncludeSelf
+    HelperNotFound
+    DecoratorNotFound
+    MissingParam
+    InvalidParamType
+    StrictModeError
+    InvalidLoggingLevel
+    BlockContentRequired
+    RecursionLimit
+    InvalidJson
+    InvalidIndex
+    HelperError
+}
+
+/// Human-readable description of an `ErrorKind`.
+pub fn ErrorKind.description(kind: ErrorKind) -> str {
+    match kind {
+        .SyntaxError => "syntax error",
+        .UnclosedTag => "unclosed tag",
+        .MismatchingClosedHelper => "mismatching closed helper",
+        .MismatchingClosedDecorator => "mismatching closed decorator",
+        .InvalidParam => "invalid parameter",
+        .InvalidJsonPath => "invalid JSON path",
+        .TemplateNotFound => "template not found",
+        .PartialNotFound => "partial not found",
+        .PartialBlockNotFound => "partial block not found",
+        .CannotIncludeSelf => "cannot include self",
+        .HelperNotFound => "helper not found",
+        .DecoratorNotFound => "decorator not found",
+        .MissingParam => "missing parameter",
+        .InvalidParamType => "invalid parameter type",
+        .StrictModeError => "variable not found in strict mode",
+        .InvalidLoggingLevel => "invalid logging level",
+        .BlockContentRequired => "block content required",
+        .RecursionLimit => "maximum recursion depth exceeded",
+        .InvalidJson => "invalid JSON",
+        .InvalidIndex => "invalid array index",
+        .HelperError => "helper error",
+    }
+}
+
+/// Typed error returned by template compilation, JSON parsing, or rendering.
+@derive(Eq)
+pub struct Error {
+    pub kind: ErrorKind
+    pub detail: str
+    pub template_name: Option<str> = .None
+    pub line: Option<u32> = .None
+    pub col: Option<u32> = .None
+}
+
+impl std.Show for Error {
+    fn show(e: Self, mut s: str) {
+        s.push(e.kind.description())
+        if !e.detail.is_empty() {
+            s.push(": ")
+            s.push(e.detail)
+        }
+        if e.template_name is .Some(name) {
+            s.push(" in \"")
+            s.push(name)
+            s.push("\"")
+        }
+        if e.line is .Some(ln) {
+            s.push(" at line ")
+            std.text.push_u64(mut s, ln.to_u64())
+            if e.col is .Some(c) {
+                s.push(", column ")
+                std.text.push_u64(mut s, c.to_u64())
+            }
+        }
+    }
+}
+
+/// Construct a new `Error` with `kind` and `detail`.
+pub fn Error.new(kind: ErrorKind, detail: str) -> Error {
+    Error { kind, detail: detail.clone(), template_name: .None, line: .None, col: .None }
+}
+
+/// Construct a `Error` with explicit location metadata.
+pub fn Error.at(kind: ErrorKind, detail: str, template_name: Option<str>, line: u32, col: u32) -> Error {
+    Error {
+        kind,
+        detail: detail.clone(),
+        template_name: match template_name {
+            .Some(n) => .Some(n.clone()),
+            .None => .None,
+        },
+        line: .Some(line),
+        col: .Some(col),
+    }
+}
+
+/// Attach template name and line/column if not already set on `e`.
+pub fn Error.with_location(move e: Error, template_name: Option<str>, line: u32, col: u32) -> Error {
+    let out_name: Option<str> = match e.template_name {
+        .Some(existing) => .Some(existing),
+        .None => match template_name {
+            .Some(n) => .Some(n.clone()),
+            .None => .None,
+        },
+    }
+    let out_line: Option<u32> = if e.line is .Some(_) { e.line } else { .Some(line) }
+    let out_col: Option<u32> = if e.col is .Some(_) { e.col } else { .Some(col) }
+    Error {
+        kind: e.kind,
+        detail: e.detail,
+        template_name: out_name,
+        line: out_line,
+        col: out_col,
+    }
+}
+
+/// Output escaping policy used for double-mustache `{{expr}}` rendering.
+@derive(Copy, Eq, Show)
+pub enum EscapeMode {
+    /// Standard Handlebars HTML escaping (`&`, `<`, `>`, `"`, `'`, `` ` ``, `=`).
+    Html
+    /// Pass strings through verbatim without escaping (like `handlebars::no_escape`).
+    NoEscape
+}
+
+/// Resolved positional or hash argument delivered to a custom helper via `HelperProvider`.
+pub struct HelperParam {
+    pub value: Value
+    pub relative_path: Option<str> = .None
+    pub is_missing: bool = false
+}
+
+/// Named hash argument `key=value` delivered to a custom helper.
+pub struct HashEntry {
+    pub key: str
+    pub param: HelperParam
+}
+
+/// Invocation payload passed to `HelperProvider.call_helper`.
+pub struct HelperCall {
+    pub name: str
+    pub params: Vec<HelperParam>
+    pub hash: Vec<HashEntry>
+    pub is_block: bool = false
+    pub has_template: bool = false
+    pub has_inverse: bool = false
+}
+
+/// Borrow the positional parameter at `idx`, or `.None` if out of range.
+pub fn HelperCall.param(h: HelperCall, idx: u64) -> Option<view HelperParam> {
+    h.params.get_view(idx)
+}
+
+/// Borrow the value of the positional parameter at `idx`, or `.None` if out of range.
+pub fn HelperCall.param_value(h: HelperCall, idx: u64) -> Option<view Value> {
+    match h.params.get_view(idx) {
+        .Some(p) => .Some(p.value),
+        .None => .None,
+    }
+}
+
+/// Borrow the hash parameter for `key`, or `.None` if absent.
+pub fn HelperCall.hash_get(h: HelperCall, key: str) -> Option<view HelperParam> {
+    let n: u64 = h.hash.len()
+    let i: u64 = 0u64
+    while i < n {
+        if h.hash[i].key == key {
+            return .Some(h.hash[i].param)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Borrow the hash value for `key`, or `.None` if absent.
+pub fn HelperCall.hash_value(h: HelperCall, key: str) -> Option<view Value> {
+    match h.hash_get(key) {
+        .Some(p) => .Some(p.value),
+        .None => .None,
+    }
+}
+
+/// Result returned by a custom helper implementation in `HelperProvider`.
+pub enum HelperOutcome {
+    /// Helper name is not registered in this provider; fall back to built-ins or missing-helper error.
+    NotFound
+    /// Helper returned a dynamic `Value` (used directly in subexpressions; formatted & escaped in `{{...}}`, raw in `{{{...}}}`).
+    Value(Value)
+    /// Helper produced text (`raw: true` skips HTML escaping even inside `{{...}}`).
+    Text { text: str, raw: bool = false }
+    /// Block helper: render the primary body (`template`), optionally wrapped by raw `prefix`/`suffix`.
+    RenderBody { prefix: str = "", suffix: str = "" }
+    /// Block helper: render the inverse (`{{else}}`) branch, optionally wrapped by raw `prefix`/`suffix`.
+    RenderInverse { prefix: str = "", suffix: str = "" }
+    /// Block helper: render the primary body with `ctx` pushed as a new block context scope.
+    RenderBodyWith { ctx: Value, prefix: str = "", suffix: str = "" }
+    /// Block helper: render the primary body `count` times with `@index`, `@first`, `@last`.
+    RepeatBody { count: u64 }
+    /// Helper succeeded and produced no output.
+    Empty
+}
+
+/// Pure, zero-closure-capture extension service for custom Handlebars helpers (including
+/// `helperMissing` and `blockHelperMissing` hooks).
+pub service HelperProvider default HelperProvider.Empty {
+    fn has_helper(name: str) -> bool
+    fn call_helper(req: HelperCall) -> HelperOutcome fails { Error }
+}
+
+/// Default empty `HelperProvider` registering no custom helpers.
+pub layer HelperProvider.Empty: HelperProvider {
+    fn has_helper(_name: str) -> bool {
+        false
+    }
+    fn call_helper(_req: HelperCall) -> HelperOutcome fails { Error } {
+        .NotFound
+    }
+}
+
+/// Deterministic default SipHash key for pure `caps: []` maps. Callers requiring host-seeded
+/// HashDoS isolation may construct a `Registry` with `Registry.with_key`.
+priv fn default_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x68u8, 0x62u8, 0x73u8, 0x2du8, 0x62u8, 0x6cu8, 0x6fu8, 0x6fu8,
+        0x64u8, 0x2du8, 0x73u8, 0x69u8, 0x70u8, 0x6bu8, 0x65u8, 0x79u8,
+    ])
+}

@@ -1,0 +1,140 @@
+/// Unit tests for `Value`, JSON parsing/serialization, comparisons, truthiness, and HTML escaping.
+namespace handlebars
+
+test "html escape fast path and special characters" {
+    assert escape_html("") == ""
+    assert escape_html("plain text, 日本語") == "plain text, 日本語"
+    assert escape_html("<a href=\"x\">'`&</a>") == "&lt;a href&#x3D;&quot;x&quot;&gt;&#x27;&#x60;&amp;&lt;/a&gt;"
+    assert escape_html("é<ü>🎈&") == "é&lt;ü&gt;🎈&amp;"
+    assert escape_html("<br/>") == "&lt;br/&gt;"
+}
+
+test "value truthiness matches handlebars-rust" {
+    assert !Value.Null.is_truthy(false)
+    assert !Value.Null.is_truthy(true)
+    assert Value.Bool(true).is_truthy(false)
+    assert !Value.Bool(false).is_truthy(false)
+    assert Value.Int(16i64).is_truthy(false)
+    assert Value.Int(16i64).is_truthy(true)
+    assert !Value.Int(0i64).is_truthy(false)
+    assert Value.Int(0i64).is_truthy(true)
+    assert Value.Float(1.0).is_truthy(false)
+    assert !Value.Float(0.0).is_truthy(false)
+    assert Value.Float(0.0).is_truthy(true)
+    let nan_v: f64 = 0.0 / 0.0
+    assert !Value.Float(nan_v).is_truthy(false)
+    assert !Value.Float(nan_v).is_truthy(true)
+    assert !Value.String("").is_truthy(false)
+    assert Value.String("hi").is_truthy(false)
+    assert !Value.Array([]).is_truthy(false)
+    assert Value.Array([.Int(1i64)]).is_truthy(false)
+    assert !Value.empty_object().is_truthy(false)
+    let ob = Value.object()
+    ob.set("k", .Int(0i64))
+    assert ob.build().is_truthy(false)
+}
+
+test "value render_str parity with handlebars-rust JsonRender" {
+    let raw: str = "<p>Hello world</p>\n<p thing=\"hello\"</p>"
+    assert Value.String(raw.clone()).render_str() == raw
+    assert Value.Null.render_str() == ""
+    assert Value.Bool(true).render_str() == "true"
+    assert Value.Bool(false).render_str() == "false"
+    assert Value.Int(-42i64).render_str() == "-42"
+    assert Value.Float(1.5).render_str() == "1.5"
+    assert Value.Array([.Int(1i64), .Int(2i64), .Int(3i64)]).render_str() == "[1, 2, 3]"
+    assert Value.empty_object().render_str() == "[object]"
+}
+
+test "value equality and numeric comparison parity" {
+    assert value_eq(.Int(5i64), .Float(5.0))
+    assert value_eq(.Float(5.0), .Int(5i64))
+    assert value_eq(.Int(0i64), .Float(0.0))
+    assert value_eq(.Int(-1i64), .Float(-1.0))
+    assert !value_eq(.Int(5i64), .Float(5.5))
+    assert !value_eq(.Int(5i64), .String("5"))
+    assert !value_eq(.Int(5i64), .Array([.Int(5i64)]))
+    assert value_eq(.Array([.Int(5i64)]), .Array([.Int(5i64)]))
+
+    // High precision integer comparison beyond f64 2^53 mantissa
+    assert value_cmp(.Int(9007199254740992i64), .Int(9007199254740993i64)) is .Some(.Less)
+    // Mixed string-number comparison
+    assert value_cmp(.Int(53i64), .String("35")) is .Some(.Greater)
+    assert value_cmp(.String("35"), .Int(53i64)) is .Some(.Less)
+    assert value_cmp(.String("-1.00"), .Int(0i64)) is .Some(.Less)
+    assert value_cmp(.String("1.00"), .Int(0i64)) is .Some(.Greater)
+    assert value_cmp(.Bool(true), .Bool(false)) is .Some(.Greater)
+    assert value_cmp(.String("a"), .String("b")) is .Some(.Less)
+}
+
+test "value parse_json and to_json_str round trip" {
+    let src: str = "{\"name\":\"Nerd\",\"count\":42,\"ratio\":3.25,\"ok\":true,\"nil\":null,\"arr\":[1,\"a\\nb\",{\"emoji\":\"\\uD83D\\uDE00\"}]}"
+    let v: Value = Value.parse_json(src)?
+    assert v.get_view("name") is .Some(.String("Nerd"))
+    assert v.get_view("count") is .Some(.Int(42i64))
+    assert v.get_view("ok") is .Some(.Bool(true))
+    assert v.get_view("nil") is .Some(.Null)
+    let encoded: str = v.to_json_str()
+    let reparsed: Value = Value.parse_json(encoded)?
+    assert v == reparsed
+
+    // Bridge from std.json.Value
+    let std_val: std.json.Value = std.json.Value.parse(src)?
+    let bridged: Value = Value.from_std_json(std_val)
+    assert bridged == v
+}
+
+test "value parse_json rejects malformed input" {
+    let bad1: Result<Value, Error> = try { Value.parse_json("{bad}")? }
+    assert bad1 is .Err(_)
+    let bad2: Result<Value, Error> = try { Value.parse_json("123 trailing")? }
+    assert bad2 is .Err(_)
+    let bad3: Result<Value, Error> = try { Value.parse_json("[1, 2")? }
+    assert bad3 is .Err(_)
+    let bad4: Result<Value, Error> = try { Value.parse_json("\"\\uD800\"")? }
+    assert bad4 is .Err(_)
+    let bad5: Result<Value, Error> = try { Value.parse_json("01")? }
+    assert bad5 is .Err(_)
+}
+
+test "public Value constructors, accessors, and Registry getters" {
+    assert Value.null().is_null()
+    assert Value.from_bool(true).as_bool() is .Some(true)
+    assert Value.from_i64(-7i64).as_i64() is .Some(-7i64)
+    assert Value.from_u64(42u64).as_i64() is .Some(42i64)
+    assert Value.from_u64(18446744073709551615u64).as_f64() is .Some(_)
+    assert (Value.from_f64(2.5).as_f64() ?? 0.0) == 2.5
+    assert Value.from_str("hi").as_str_view() is .Some("hi")
+    let arr: Value = Value.from_array([.Int(10i64), .Int(20i64)])
+    assert arr.at_view(1u64) is .Some(.Int(20i64))
+    let obj: Value = Value.from_entries([ObjectEntry { key: "k", value: .Int(9i64) }])
+    assert obj.get_view("k") is .Some(.Int(9i64))
+
+    let r = Registry.new()
+    r.set_strict_mode(true)
+    assert r.strict_mode()
+    r.set_prevent_indent(true)
+    assert r.prevent_indent()
+    r.set_recursive_lookup(true)
+    assert r.recursive_lookup()
+    r.set_mustache_sections(false)
+    assert !r.mustache_sections()
+    r.set_escape_mode(.NoEscape)
+    assert r.escape_mode() is .NoEscape
+    r.set_max_recursion_depth(32u64)
+    assert r.max_recursion_depth() == 32u64
+
+    let t_named: TemplateAst = compile_named("hello", "Hi {{name}}")?
+    let t_part: TemplateAst = compile_partial("p", "  {{name}}")?
+    r.register_template("hello", move t_named)
+    r.register_template("p", move t_part)
+    assert r.get_template_view("hello") is .Some(_)
+    let out_b = std.text.Builder.new()
+    r.render_into("hello", Value.parse_json("{\"name\":\"Ada\"}")?, mut out_b)?
+    assert out_b.finish() == "Hi Ada"
+    assert render_template_json("{{x}}", "{\"x\":\"ok\"}")? == "ok"
+
+    provide { HelperProvider.Empty } {
+        assert r.render_json_with_helpers("hello", "{\"name\":\"Bob\"}")? == "Hi Bob"
+    }
+}

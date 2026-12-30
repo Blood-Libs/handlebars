@@ -1,0 +1,182 @@
+# handlebars (Blood)
+
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/handlebars@v0.1.0` · Pure Blood (`caps: []`, `0 unsafe`, native LLVM + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
+Pure-Blood Handlebars & Mustache template engine ported from Rust's [`sunng87/handlebars-rust`](https://github.com/sunng87/handlebars-rust) (`6.4.4`, commit `564102be17b8c9b114e91259ce8a5f694f6a0f30`) for **Blood `v0.0.26`**.
+
+- **100% Pure & Portable:** `caps: []`, **0 `unsafe`**, **0 external dependencies** (only `std`), deterministic on native LLVM and freestanding `wasm32-unknown-unknown`.
+- **Performance-First Zero-Copy Architecture:**
+  - Templates and partials are compiled once into `TemplateAst` in `std.SecureMap` and borrowed via `get_view_str` on every `render` call.
+  - The root data context (`ctx: Value`) is borrowed read-only throughout evaluation and `{{#each}}`/`{{#with}}` loops (no cloning of root context, AST, or iterated elements).
+  - Single pre-sized `std.text.Builder` output buffer + single-pass ASCII fast-path HTML escaping (`0` heap allocations verified via `@budget(max_heap_allocs: 0)`).
+- **Idiomatic Blood Extensibility:** Custom helpers (expression, subexpression, block helpers, `helperMissing`, `blockHelperMissing`) are provided via `service HelperProvider` with zero captured closures.
+
+---
+
+## Installation
+
+```sh
+blood pkg add github:Blood-Libs/handlebars@v0.1.0
+```
+
+Or in `package.blood`:
+
+```blood
+Package {
+    name: "my_app"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "handlebars", source: .Git { url: "https://github.com/Blood-Libs/handlebars.git", tag: "v0.1.0" }, caps: [] }
+    ]
+}
+```
+
+---
+
+## Quick Examples
+
+### 1. Pre-compiled `Registry` & JSON Rendering
+
+```blood
+let hbs = handlebars.Registry.new()
+hbs.register_template_string(
+    "card",
+    "<h1>{{title}}</h1><ul>{{#each items}}<li>{{@index}}: {{name}}</li>{{/each}}</ul>",
+)?
+
+let html: str = hbs.render_json(
+    "card",
+    "{\"title\":\"A & B\",\"items\":[{\"name\":\"Blood\"},{\"name\":\"Wasm\"}]}",
+)?
+// -> "<h1>A &amp; B</h1><ul><li>0: Blood</li><li>1: Wasm</li></ul>"
+```
+
+### 2. Building `Value` Contexts Directly
+
+```blood
+let ob = handlebars.Value.object()
+ob.set("user", handlebars.Value.from_str("<b>Ada</b>"))
+ob.set("active", handlebars.Value.from_bool(true))
+let ctx = ob.build()
+
+let out: str = handlebars.render_template(
+    "{{#if active}}Hi {{user}} (raw: {{{user}}}){{/if}}",
+    ctx,
+)?
+// -> "Hi &lt;b&gt;Ada&lt;/b&gt; (raw: <b>Ada</b>)"
+```
+
+### 3. Partials, Partial Blocks & Inline Partials
+
+```blood
+let hbs = handlebars.Registry.new()
+hbs.register_partial("layout", "<main>{{> @partial-block}}</main>")?
+let out: str = hbs.render_template(
+    "{{#> layout}}{{#*inline \"badge\"}}[{{tag}}]{{/inline}}Hello {{> badge tag=\"v0.1\"}}{{/layout}}",
+    handlebars.Value.null(),
+)?
+// -> "<main>Hello [v0.1]</main>"
+```
+
+### 4. Custom Helpers via `service HelperProvider`
+
+```blood
+pub layer AppHelpers: handlebars.HelperProvider {
+    fn has_helper(name: str) -> bool {
+        name == "shout" || name == "bold"
+    }
+    fn call_helper(req: handlebars.HelperCall) -> handlebars.HelperOutcome fails { handlebars.Error } {
+        if req.name == "shout" {
+            let text: str = match req.param_value(0u64) {
+                .Some(v) => std.text.upper(v.render_str()),
+                .None => "",
+            }
+            return .Text { text, raw: false }
+        }
+        if req.name == "bold" {
+            return .RenderBody { prefix: "<b>", suffix: "</b>" }
+        }
+        .NotFound
+    }
+}
+
+let hbs = handlebars.Registry.new()
+let out: str = provide { AppHelpers } {
+    hbs.render_template_json_with_helpers("{{#bold}}{{shout msg}}{{/bold}}", "{\"msg\":\"hello\"}")?
+}
+// -> "<b>HELLO</b>"
+```
+
+### 5. Strict Mode, Mustache Sections & Recursion Guard
+
+```blood
+let hbs = handlebars.Registry.new()
+hbs.set_strict_mode(true)
+hbs.set_max_recursion_depth(32u64)
+
+// Mustache sections & inverted sections work out of the box:
+let m: str = handlebars.render_template_json(
+    "{{#items}}({{.}}){{/items}}{{^items}}empty{{/items}}",
+    "{\"items\":[1,2,3]}",
+)?
+// -> "(1)(2)(3)"
+```
+
+---
+
+## Architecture & Module Map
+
+| File | Responsibility |
+|---|---|
+| `package.blood` | Package manifest (`name: "handlebars"`, `version: "0.1.0"`, `caps: []`) |
+| `types.blood` | `ErrorKind`, `Error`, `EscapeMode`, `HelperCall`, `HelperOutcome`, `service HelperProvider`, `HelperProvider.Empty` |
+| `escape.blood` | Fast-path ASCII HTML escaping (`&`, `<`, `>`, `"`, `'`, `` ` ``, `=`) and single-pass indented streaming writers |
+| `value.blood` | `Value` (`Null`, `Bool`, `Int`, `Float`, `String`, `Array`, `Object`), `ObjectBuilder`, direct single-pass RFC 8259 JSON parser, `std.json.Value` bridge, truthiness, ordering, JSON rendering |
+| `ast.blood` | Compact compiled AST (`TemplateAst`, `TemplateElement`, `HelperCallNode`, `DecoratorNode`, `Path`, `Param`, `Subexpression`, `BlockParam`) |
+| `parser.blood` | Single-pass UTF-8 lexer, `Path.parse`, literal/subexpression parser, whitespace control & standalone line stripper |
+| `eval.blood` | Zero-copy evaluator, path & block-param resolver, built-in helpers, Mustache sections, inline/dynamic/block partial expansion |
+| `registry.blood` | Pre-compiling `Registry` (`std.SecureMap`), `dev_mode`, `strict_mode`, `prevent_indent`, `recursive_lookup`, `max_recursion_depth`, and top-level helpers |
+
+---
+
+## Feature Parity vs `sunng87/handlebars-rust`
+
+| Feature | Status | Notes |
+|---|---|---|
+| `{{expr}}` HTML-escaped interpolation | Full | Exact 7-character Handlebars.js entity table (`&<>"'\`=`) |
+| `{{{raw}}}`, `{{& raw}}`, `{{~{raw}~}}` | Full | Legacy & modern unescaped forms |
+| Comments `{{! ... }}` & `{{!-- ... --}}` | Full | Including tilde whitespace trimming |
+| Raw blocks `{{{{raw}}}}...{{{{/raw}}}}` | Full | Preserves internal whitespace + standalone stripping |
+| Whitespace control (`{{~`, `~}}`, `{~{`, `}~}`, `{{~{`, `}~}}`) | Full | Plus standalone line stripping & EOF rules (`#611`, `#766`) |
+| Backslash mustache escapes (`\{{`, `\\{{`) | Full | Matches issue `#216` parity |
+| Blocks `{{#helper args hash as \|p1 p2\|}}...{{else if}}...{{else}}...{{/helper}}` | Full | Arbitrary `else if` chains + `{{^}}` divider |
+| Mustache sections `{{#section}}` & inverted `{{^section}}` + `{{.}}` | Full | Configurable via `set_mustache_sections` |
+| Subexpressions `(helper (inner a b) k=v)` | Full | Arbitrarily nested, depth-guarded |
+| Literals (`"..."`, `'...'`, int, float, bool, `null`, `undefined`, `[...]`, `{...}`) | Full | Plus quoted literal field references `{{"foo bar"}}` |
+| JSON paths (`a.b`, `a/b`, `../`, `./this`, `@root`, `@index`, `@key`, `@first`, `@last`, `@level`, `@../index`, `../@index`, `[...]`) | Full | Overflow past root resolves to missing |
+| Built-in helpers (`if`, `unless`, `each`, `with`, `lookup`, `log`, `raw`, `eq`, `ne`, `gt`, `gte`, `lt`, `lte`, `and`, `or`, `not`, `len`) | Full | Including `includeZero`, `#592`, block & expression modes |
+| Partials `{{> p}}`, partial blocks `{{#> p}}`, `{{> @partial-block}}`, inline partials `{{#*inline}}`, dynamic partials `{{> (expr)}}` | Full | Including `#143`, `#495`, `#756`, auto-indentation & `prevent_indent` |
+| Custom helpers (`service HelperProvider`) + `helperMissing` / `blockHelperMissing` | Full | Zero captured closures; supports value, text, raw, and block outcomes |
+| Strict mode, `dev_mode`, `recursive_lookup`, `EscapeMode.NoEscape`, `max_recursion_depth` | Full | Direct `render_json` & `Value.from_std_json` |
+| Filesystem `dir_source` / `rust-embed` | Intentionally omitted | Core is strictly `caps: []` (pure / wasm32); load files in host layer |
+| Rhai scripting (`script_helper`) / custom decorators beyond `inline` | Not in `v0.1.0` | Use pure Blood `service HelperProvider` layers instead |
+
+---
+
+## Verification
+
+```sh
+blood check
+blood test --engine vm
+blood lint
+```
+
+---
+
+## License & Attribution
+
+Licensed under the **MIT License** (see [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md)).
+Derived from `sunng87/handlebars-rust` (Copyright (c) 2014 Ning Sun, MIT License).

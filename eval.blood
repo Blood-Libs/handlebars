@@ -1,0 +1,2037 @@
+/// Zero-copy Handlebars & Mustache evaluator, path resolver, built-in helpers, and partial expansion.
+namespace handlebars
+
+priv const PARTIAL_BLOCK_NAME: str = "@partial-block"
+priv const HELPER_MISSING_NAME: str = "helperMissing"
+priv const BLOCK_HELPER_MISSING_NAME: str = "blockHelperMissing"
+
+/// Compact step inside a block's base path into the root `ctx: Value` (integer indices avoid `str` allocs).
+priv enum BaseSeg {
+    Key(str)
+    Index(u64)
+}
+
+/// Binding stored for a block parameter (`as |v k|`) or partial hash parameter.
+priv enum BlockParamBind {
+    /// Path relative to the owning block frame's base path (zero-copy into `ctx`).
+    RelPath(Vec<BaseSeg>)
+    /// Owned value (for `@index`, `@key`, derived/literal values, partial hash args).
+    OwnedVal(Value)
+}
+
+priv struct BlockParamSlot {
+    name: str
+    bind: BlockParamBind
+}
+
+priv struct LocalVarSlot {
+    name: str
+    value: Value
+}
+
+priv struct InlinePartialSlot {
+    name: str
+    ast: TemplateAst
+}
+
+/// Single lexical block scope pushed by `#each`, `#with`, partials, and Mustache sections.
+priv struct BlockFrame {
+    base_path: Vec<BaseSeg>
+    base_value: Option<Value>
+    block_params: Vec<BlockParamSlot>
+    local_vars: Vec<LocalVarSlot>
+    local_partials: Vec<InlinePartialSlot>
+}
+
+priv fn BlockFrame.new() -> BlockFrame {
+    BlockFrame {
+        base_path: [],
+        base_value: .None,
+        block_params: [],
+        local_vars: [],
+        local_partials: [],
+    }
+}
+
+priv fn frame_set_local(mut f: BlockFrame, name: str, move val: Value) {
+    let n: u64 = f.local_vars.len()
+    let i: u64 = 0u64
+    while i < n {
+        if f.local_vars[i].name == name {
+            f.local_vars[i].value = move val
+            return
+        }
+        i += 1u64
+    }
+    f.local_vars.push(LocalVarSlot { name: name.clone(), value: move val })
+}
+
+priv fn frame_set_param(mut f: BlockFrame, name: str, move bind: BlockParamBind) {
+    let n: u64 = f.block_params.len()
+    let i: u64 = 0u64
+    while i < n {
+        if f.block_params[i].name == name {
+            f.block_params[i].bind = move bind
+            return
+        }
+        i += 1u64
+    }
+    f.block_params.push(BlockParamSlot { name: name.clone(), bind: move bind })
+}
+
+priv fn frame_set_partial(mut f: BlockFrame, name: str, move ast: TemplateAst) {
+    let n: u64 = f.local_partials.len()
+    let i: u64 = 0u64
+    while i < n {
+        if f.local_partials[i].name == name {
+            f.local_partials[i].ast = move ast
+            return
+        }
+        i += 1u64
+    }
+    f.local_partials.push(InlinePartialSlot { name: name.clone(), ast: move ast })
+}
+
+/// Mutable evaluation state threaded through a single `render` call.
+priv struct EvalState {
+    blocks: Vec<BlockFrame>
+    partial_block_stack: Vec<Option<str>>
+    current_template: Option<str>
+    disable_escape: bool
+    trailing_newline: bool
+    content_produced: bool
+    indent_before_write: bool
+    indent_string: Option<str>
+    depth: u64
+    strict_mode: bool
+    recursive_lookup: bool
+    mustache_sections: bool
+    escape_mode: EscapeMode
+    max_recursion_depth: u64
+}
+
+priv fn new_eval_state(reg: Registry) -> EvalState {
+    EvalState {
+        blocks: [BlockFrame.new()],
+        partial_block_stack: [],
+        current_template: .None,
+        disable_escape: false,
+        trailing_newline: false,
+        content_produced: false,
+        indent_before_write: false,
+        indent_string: .None,
+        depth: 0u64,
+        strict_mode: reg.strict_mode,
+        recursive_lookup: reg.recursive_lookup,
+        mustache_sections: reg.mustache_sections,
+        escape_mode: reg.escape_mode,
+        max_recursion_depth: reg.max_recursion_depth,
+    }
+}
+
+priv fn pop_block_frame(mut st: EvalState) {
+    let n: u64 = st.blocks.len()
+    if n > 0u64 {
+        st.blocks.truncate(n - 1u64)
+    }
+}
+
+priv fn pop_partial_block_frame(mut st: EvalState) {
+    let n: u64 = st.partial_block_stack.len()
+    if n > 0u64 {
+        st.partial_block_stack.truncate(n - 1u64)
+    }
+}
+
+/// Where a resolved path points without cloning root `ctx` data.
+priv enum ResolvedRef {
+    Missing
+    /// Points directly into `ctx` along `path` (zero-copy navigation!).
+    CtxPath(Vec<BaseSeg>)
+    /// Points into `st.blocks[frame_idx].base_value` along `sub_path`.
+    FrameBase { frame_idx: u64, sub_path: Vec<BaseSeg> }
+    /// Points into `st.blocks[frame_idx].block_params[slot_idx]` (`OwnedVal`) along `sub_path`.
+    FrameParam { frame_idx: u64, slot_idx: u64, sub_path: Vec<BaseSeg> }
+    /// Points into `st.blocks[frame_idx].local_vars[slot_idx]`.
+    FrameLocal { frame_idx: u64, slot_idx: u64 }
+    /// Synthesized scalar value (such as `@level`).
+    Synthesized(Value)
+}
+
+/// Evaluated parameter retaining optional zero-copy context path metadata.
+priv enum EvalArg {
+    Missing { raw: Option<str> }
+    /// Points directly into root `ctx` along `path` (no clone!).
+    CtxRef { path: Vec<BaseSeg>, raw: Option<str> }
+    /// Owned value (literal, subexpression result, or value copied from a block frame).
+    Owned { val: Value, raw: Option<str> }
+}
+
+// ============================================================================
+// Zero-Copy Context Navigation
+// ============================================================================
+
+/// Navigate `v` by `segs[idx..]` returning a borrowed `view Value` (0 allocations).
+priv fn navigate_view_rec(v: Value, segs: [BaseSeg], idx: u64) -> Option<view Value> fails { Error } {
+    if idx >= segs.len() {
+        return .Some(v)
+    }
+    match segs[idx] {
+        .Index(i) => match v {
+            .Array(items) => match items.get_view(i) {
+                .Some(child) => navigate_view_rec(child, segs, idx + 1u64)?,
+                .None => .None,
+            },
+            .Object(_) => {
+                let k: str = ""
+                std.text.push_u64(mut k, i)
+                match v.get_view(k) {
+                    .Some(child) => navigate_view_rec(child, segs, idx + 1u64)?,
+                    .None => .None,
+                }
+            },
+            _ => .None,
+        },
+        .Key(k) => match v {
+            .Object(_) => match v.get_view(k) {
+                .Some(child) => navigate_view_rec(child, segs, idx + 1u64)?,
+                .None => .None,
+            },
+            .Array(items) => {
+                let parsed: u64 = parse_strict_array_idx(k)?
+                match items.get_view(parsed) {
+                    .Some(child) => navigate_view_rec(child, segs, idx + 1u64)?,
+                    .None => .None,
+                }
+            },
+            _ => .None,
+        },
+    }
+}
+
+/// Parse non-negative base-10 integer string for array indexing, failing `InvalidIndex` otherwise.
+priv fn parse_strict_array_idx(s: str) -> u64 fails { Error } {
+    let bs: [u8] = s
+    if bs.len() == 0u64 {
+        fail Error.new(.InvalidIndex, "invalid array index \"\"")
+    }
+    let idx: u64 = std.num.parse_u64(s) catch {
+        std.Malformed { .. } => fail Error.new(.InvalidIndex, "invalid array index \"$s\""),
+        std.Overflow { .. } => fail Error.new(.InvalidIndex, "array index overflow \"$s\""),
+    }
+    idx
+}
+
+/// Strict canonical array index for `lookup` (`"0"`, `"1"`, rejecting `"01"`, `"+1"`, `"-1"`).
+priv fn parse_canonical_u64(s: str) -> Option<u64> {
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    if n == 0u64 { return .None }
+    if n > 1u64 && bs[0u64] == '0' { return .None }
+    let i: u64 = 0u64
+    while i < n {
+        if bs[i] < '0' || bs[i] > '9' { return .None }
+        i += 1u64
+    }
+    let parsed: Result<u64, Error> = try {
+        std.num.parse_u64(s) catch {
+            std.Malformed { .. } => fail Error.new(.InvalidIndex, "bad"),
+            std.Overflow { .. } => fail Error.new(.InvalidIndex, "bad"),
+        }
+    }
+    match parsed {
+        .Ok(u) => .Some(u),
+        .Err(_) => .None,
+    }
+}
+
+priv fn append_path_segs(mut dst: Vec<BaseSeg>, src: [PathSeg], start: u64) {
+    let n: u64 = src.len()
+    let i: u64 = start
+    while i < n {
+        if src[i] is .Named(s) {
+            dst.push(.Key(s.clone()))
+        }
+        i += 1u64
+    }
+}
+
+priv fn append_base_segs(mut dst: Vec<BaseSeg>, src: [BaseSeg]) {
+    for seg in src {
+        dst.push(seg.clone())
+    }
+}
+
+/// Find a block param named `name`, searching innermost frame to outermost.
+priv fn find_block_param(blocks: [BlockFrame], name: str) -> Option<(u64, u64)> {
+    let f: u64 = blocks.len()
+    while f > 0u64 {
+        f -= 1u64
+        let pn: u64 = blocks[f].block_params.len()
+        let j: u64 = 0u64
+        while j < pn {
+            if blocks[f].block_params[j].name == name {
+                return .Some((f, j))
+            }
+            j += 1u64
+        }
+    }
+    .None
+}
+
+priv fn pop_penultimate_seg(mut full: Vec<BaseSeg>) -> bool {
+    let flen: u64 = full.len()
+    if flen <= 1u64 {
+        return false
+    }
+    full.swap(flen - 2u64, flen - 1u64)
+    full.truncate(flen - 1u64)
+    true
+}
+
+/// Resolve `path` against `st.blocks` and root `ctx` without cloning any context values.
+priv fn resolve_path_ref(st: EvalState, ctx: Value, path: Path) -> ResolvedRef fails { Error } {
+    match path {
+        .Local { level, name, .. } => {
+            let blen: u64 = st.blocks.len()
+            if level >= blen {
+                return .Missing
+            }
+            let f_idx: u64 = blen - 1u64 - level
+            let ln: u64 = st.blocks[f_idx].local_vars.len()
+            let i: u64 = 0u64
+            while i < ln {
+                if st.blocks[f_idx].local_vars[i].name == name {
+                    return .FrameLocal { frame_idx: f_idx, slot_idx: i }
+                }
+                i += 1u64
+            }
+            if name == "level" {
+                return .Synthesized(.Int(f_idx.to_i64()))
+            }
+            .Missing
+        },
+        .Relative { segs, has_explicit_this, .. } => {
+            let sn: u64 = segs.len()
+            let up_depth: u64 = 0u64
+            let from_root: bool = false
+            let bp_hit: Option<(u64, u64)> = .None
+
+            let scan: u64 = 0u64
+            while scan < sn {
+                match segs[scan] {
+                    .Up => {
+                        up_depth += 1u64
+                        scan += 1u64
+                    },
+                    .Root => {
+                        from_root = true
+                        break
+                    },
+                    .Named(first_name) => {
+                        bp_hit = find_block_param(st.blocks.view_of(), first_name)
+                        break
+                    },
+                }
+            }
+
+            // 1. Block parameter match (takes precedence even after `../` like `{{../x}}`)
+            if bp_hit is .Some((bp_frame, bp_slot)) {
+                let tail_start: u64 = up_depth + 1u64
+                match st.blocks[bp_frame].block_params[bp_slot].bind {
+                    .OwnedVal(_) => {
+                        let sub: Vec<BaseSeg> = []
+                        append_path_segs(mut sub, segs.view_of(), tail_start)
+                        // Check existence
+                        match st.blocks[bp_frame].block_params[bp_slot].bind {
+                            .OwnedVal(v) => {
+                                if navigate_view_rec(v, sub.view_of(), 0u64)? is .Some(_) {
+                                    return .FrameParam { frame_idx: bp_frame, slot_idx: bp_slot, sub_path: move sub }
+                                } else {
+                                    return .Missing
+                                }
+                            },
+                            .RelPath(_) => return .Missing,
+                        }
+                    },
+                    .RelPath(rel) => {
+                        if st.blocks[bp_frame].base_value is .Some(bv) {
+                            let sub: Vec<BaseSeg> = []
+                            append_base_segs(mut sub, rel.view_of())
+                            append_path_segs(mut sub, segs.view_of(), tail_start)
+                            if navigate_view_rec(bv, sub.view_of(), 0u64)? is .Some(_) {
+                                return .FrameBase { frame_idx: bp_frame, sub_path: move sub }
+                            } else {
+                                return .Missing
+                            }
+                        } else {
+                            let full: Vec<BaseSeg> = []
+                            append_base_segs(mut full, st.blocks[bp_frame].base_path.view_of())
+                            append_base_segs(mut full, rel.view_of())
+                            append_path_segs(mut full, segs.view_of(), tail_start)
+                            if navigate_view_rec(ctx, full.view_of(), 0u64)? is .Some(_) {
+                                return .CtxPath(move full)
+                            } else {
+                                return .Missing
+                            }
+                        }
+                    },
+                }
+            }
+
+            let blen: u64 = st.blocks.len()
+
+            // 2. Explicit parent traversal `../`
+            if up_depth > 0u64 {
+                if up_depth >= blen {
+                    return .Missing
+                }
+                let target: u64 = blen - 1u64 - up_depth
+                if st.blocks[target].base_value is .Some(bv) {
+                    let sub: Vec<BaseSeg> = []
+                    append_path_segs(mut sub, segs.view_of(), up_depth)
+                    if navigate_view_rec(bv, sub.view_of(), 0u64)? is .Some(_) {
+                        return .FrameBase { frame_idx: target, sub_path: move sub }
+                    } else {
+                        return .Missing
+                    }
+                } else {
+                    let full: Vec<BaseSeg> = []
+                    append_base_segs(mut full, st.blocks[target].base_path.view_of())
+                    append_path_segs(mut full, segs.view_of(), up_depth)
+                    if navigate_view_rec(ctx, full.view_of(), 0u64)? is .Some(_) {
+                        return .CtxPath(move full)
+                    } else {
+                        return .Missing
+                    }
+                }
+            }
+
+            // 3. Explicit `@root`
+            if from_root {
+                let full: Vec<BaseSeg> = []
+                append_path_segs(mut full, segs.view_of(), 1u64)
+                if navigate_view_rec(ctx, full.view_of(), 0u64)? is .Some(_) {
+                    return .CtxPath(move full)
+                } else {
+                    return .Missing
+                }
+            }
+
+            // 4. Relative to current innermost block frame
+            let top: u64 = blen - 1u64
+            if st.blocks[top].base_value is .Some(bv) {
+                let sub: Vec<BaseSeg> = []
+                append_path_segs(mut sub, segs.view_of(), 0u64)
+                if navigate_view_rec(bv, sub.view_of(), 0u64)? is .Some(_) {
+                    return .FrameBase { frame_idx: top, sub_path: move sub }
+                } else {
+                    return .Missing
+                }
+            }
+
+            let full: Vec<BaseSeg> = []
+            append_base_segs(mut full, st.blocks[top].base_path.view_of())
+            append_path_segs(mut full, segs.view_of(), 0u64)
+
+            // Optional recursive lookup for single bare named path (e.g. `{{name}}`)
+            let allow_rec: bool = st.recursive_lookup
+                && !has_explicit_this
+                && sn == 1u64
+                && (segs[0u64] is .Named(_))
+            if allow_rec {
+                while !full.is_empty() {
+                    let probe: Result<Option<bool>, Error> = try {
+                        match navigate_view_rec(ctx, full.view_of(), 0u64)? {
+                            .Some(_) => .Some(true),
+                            .None => .None,
+                        }
+                    }
+                    match probe {
+                        .Ok(.Some(_)) => return .CtxPath(move full),
+                        .Ok(.None) => {
+                            if !pop_penultimate_seg(mut full) {
+                                return .Missing
+                            }
+                        },
+                        .Err(e) if e.kind is .InvalidIndex => {
+                            if !pop_penultimate_seg(mut full) {
+                                return .Missing
+                            }
+                        },
+                        .Err(e) => fail e,
+                    }
+                }
+                return .Missing
+            }
+
+            if navigate_view_rec(ctx, full.view_of(), 0u64)? is .Some(_) {
+                .CtxPath(move full)
+            } else {
+                .Missing
+            }
+        },
+    }
+}
+
+/// Render a `Value` straight into `out` via `indent_aware_write` with zero intermediate copy for `String`.
+priv fn write_value_indent_aware(
+    mut st: EvalState,
+    v: Value,
+    escape: bool,
+    mut out: std.text.Builder,
+) {
+    match v {
+        .Null => {},
+        .String(s) => indent_aware_write(mut st, s, escape, mut out),
+        .Bool(b) => indent_aware_write(mut st, if b { "true" } else { "false" }, escape, mut out),
+        .Object(_) => indent_aware_write(mut st, "[object]", escape, mut out),
+        .Int(n) => {
+            let tmp: str = ""
+            std.text.push_i64(mut tmp, n)
+            indent_aware_write(mut st, tmp, escape, mut out)
+        },
+        .Float(_) | .Array(_) => {
+            let rendered: str = v.render_str()
+            indent_aware_write(mut st, rendered, escape, mut out)
+        },
+    }
+}
+
+/// Indent-aware output write matching `handlebars-rust` `render::indent_aware_write`.
+priv fn indent_aware_write(
+    mut st: EvalState,
+    s: str,
+    escape: bool,
+    mut out: std.text.Builder,
+) {
+    let n: u64 = s.len()
+    if n == 0u64 {
+        return
+    }
+    st.content_produced = true
+    let first_is_nl: bool = is_newline_byte(s.byte(0u64))
+    let do_esc: bool = escape && !st.disable_escape && (st.escape_mode is .Html)
+
+    match st.indent_string {
+        .Some(ind) => {
+            if !first_is_nl && st.indent_before_write {
+                out.push_str(ind)
+            }
+            if do_esc {
+                push_html_escaped_indented(mut out, s, ind)
+            } else {
+                push_indented(mut out, s, ind)
+            }
+        },
+        .None => {
+            if do_esc {
+                push_html_escaped(mut out, s)
+            } else {
+                out.push_str(s)
+            }
+        },
+    }
+
+    let last_is_nl: bool = is_newline_byte(s.byte(n - 1u64))
+    st.trailing_newline = last_is_nl
+    st.indent_before_write = last_is_nl
+}
+
+/// Render a resolved `ResolvedRef` directly into `out` without cloning any `Value`!
+priv fn write_resolved_ref(
+    mut st: EvalState,
+    ctx: Value,
+    rref: ResolvedRef,
+    escape: bool,
+    mut out: std.text.Builder,
+) fails { Error } {
+    match rref {
+        .Missing => {},
+        .CtxPath(path) => {
+            if navigate_view_rec(ctx, path.view_of(), 0u64)? is .Some(v) {
+                write_value_indent_aware(mut st, v, escape, mut out)
+            }
+        },
+        .FrameBase { frame_idx, sub_path } => {
+            // Borrow `base_value` in a tight scope before mutating `st`
+            let owned_opt: Option<Value> = match st.blocks[frame_idx].base_value {
+                .Some(bv) => match navigate_view_rec(bv, sub_path.view_of(), 0u64)? {
+                    .Some(v) => .Some(v.to_owned()),
+                    .None => .None,
+                },
+                .None => .None,
+            }
+            if owned_opt is .Some(val) {
+                write_value_indent_aware(mut st, val, escape, mut out)
+            }
+        },
+        .FrameParam { frame_idx, slot_idx, sub_path } => {
+            let owned_opt: Option<Value> = match st.blocks[frame_idx].block_params[slot_idx].bind {
+                .OwnedVal(pv) => match navigate_view_rec(pv, sub_path.view_of(), 0u64)? {
+                    .Some(v) => .Some(v.to_owned()),
+                    .None => .None,
+                },
+                .RelPath(_) => .None,
+            }
+            if owned_opt is .Some(val) {
+                write_value_indent_aware(mut st, val, escape, mut out)
+            }
+        },
+        .FrameLocal { frame_idx, slot_idx } => {
+            let val: Value = st.blocks[frame_idx].local_vars[slot_idx].value.clone()
+            write_value_indent_aware(mut st, val, escape, mut out)
+        },
+        .Synthesized(val) => {
+            write_value_indent_aware(mut st, val, escape, mut out)
+        },
+    }
+}
+
+/// Evaluate a `Param` into an `EvalArg` (preserving zero-copy `CtxRef` when pointing into root `ctx`).
+priv fn eval_param_arg(
+    mut st: EvalState,
+    param: Param,
+    ctx: Value,
+    reg: Registry,
+) -> EvalArg needs { HelperProvider } fails { Error } {
+    match param {
+        .Name(n) => .Missing { raw: .Some(n.clone()) },
+        .Literal(v) => .Owned { val: v.clone(), raw: .None },
+        .Path(path) => {
+            let raw_s: str = path.raw().to_owned()
+            let rref: ResolvedRef = resolve_path_ref(st, ctx, path)?
+            match move rref {
+                .Missing => .Missing { raw: .Some(move raw_s) },
+                .CtxPath(cp) => .CtxRef { path: move cp, raw: .Some(move raw_s) },
+                .FrameBase { frame_idx, sub_path } => {
+                    let vopt: Option<Value> = match st.blocks[frame_idx].base_value {
+                        .Some(bv) => match navigate_view_rec(bv, sub_path.view_of(), 0u64)? {
+                            .Some(v) => .Some(v.to_owned()),
+                            .None => .None,
+                        },
+                        .None => .None,
+                    }
+                    match move vopt {
+                        .Some(v) => .Owned { val: move v, raw: .Some(move raw_s) },
+                        .None => .Missing { raw: .Some(move raw_s) },
+                    }
+                },
+                .FrameParam { frame_idx, slot_idx, sub_path } => {
+                    let vopt: Option<Value> = match st.blocks[frame_idx].block_params[slot_idx].bind {
+                        .OwnedVal(pv) => match navigate_view_rec(pv, sub_path.view_of(), 0u64)? {
+                            .Some(v) => .Some(v.to_owned()),
+                            .None => .None,
+                        },
+                        .RelPath(_) => .None,
+                    }
+                    match move vopt {
+                        .Some(v) => .Owned { val: move v, raw: .Some(move raw_s) },
+                        .None => .Missing { raw: .Some(move raw_s) },
+                    }
+                },
+                .FrameLocal { frame_idx, slot_idx } => {
+                    let v: Value = st.blocks[frame_idx].local_vars[slot_idx].value.clone()
+                    .Owned { val: move v, raw: .Some(move raw_s) }
+                },
+                .Synthesized(v) => .Owned { val: move v, raw: .Some(move raw_s) },
+            }
+        },
+        .Subexpression(sub) => {
+            let v: Value = eval_subexpression(mut st, sub.view(), ctx, reg)?
+            .Owned { val: move v, raw: .None }
+        },
+    }
+}
+
+/// Materialize an `EvalArg` into an owned `Value` (only used when building `HelperCall` or derived values).
+priv fn eval_arg_to_value(arg: EvalArg, ctx: Value) -> Value fails { Error } {
+    match arg {
+        .Missing { .. } => .Null,
+        .Owned { val, .. } => val.clone(),
+        .CtxRef { path, .. } => match navigate_view_rec(ctx, path.view_of(), 0u64)? {
+            .Some(v) => v.to_owned(),
+            .None => .Null,
+        },
+    }
+}
+
+/// Evaluate `arg`'s truthiness without cloning `ctx` values!
+priv fn eval_arg_truthy(arg: EvalArg, ctx: Value, include_zero: bool) -> bool fails { Error } {
+    match arg {
+        .Missing { .. } => false,
+        .Owned { val, .. } => val.is_truthy(include_zero),
+        .CtxRef { path, .. } => match navigate_view_rec(ctx, path.view_of(), 0u64)? {
+            .Some(v) => v.is_truthy(include_zero),
+            .None => false,
+        },
+    }
+}
+
+priv fn eval_arg_is_missing(arg: EvalArg) -> bool {
+    arg is .Missing { .. }
+}
+
+priv fn eval_arg_raw(arg: EvalArg) -> Option<str> {
+    match arg {
+        .Missing { raw } => match raw { .Some(s) => .Some(s.clone()), .None => .None },
+        .CtxRef { raw, .. } => match raw { .Some(s) => .Some(s.clone()), .None => .None },
+        .Owned { raw, .. } => match raw { .Some(s) => .Some(s.clone()), .None => .None },
+    }
+}
+
+/// Expand a `Param` as a helper/partial/decorator name (evaluating subexpressions if dynamic).
+priv fn expand_param_as_name(
+    mut st: EvalState,
+    param: Param,
+    ctx: Value,
+    reg: Registry,
+) -> str needs { HelperProvider } fails { Error } {
+    match param {
+        .Name(n) => n.clone(),
+        .Path(p) => p.as_name().to_owned(),
+        .Literal(v) => v.render_str(),
+        .Subexpression(sub) => {
+            let v: Value = eval_subexpression(mut st, sub.view(), ctx, reg)?
+            v.render_str()
+        },
+    }
+}
+
+// ============================================================================
+// Built-in Helpers & Custom Helper Dispatch
+// ============================================================================
+
+priv fn is_builtin_helper(name: str) -> bool {
+    name == "if"
+        || name == "unless"
+        || name == "each"
+        || name == "with"
+        || name == "lookup"
+        || name == "log"
+        || name == "raw"
+        || name == "eq"
+        || name == "ne"
+        || name == "gt"
+        || name == "gte"
+        || name == "lt"
+        || name == "lte"
+        || name == "and"
+        || name == "or"
+        || name == "not"
+        || name == "len"
+}
+
+priv fn build_helper_call(
+    mut st: EvalState,
+    name: str,
+    params: [Param],
+    hash: [HashParam],
+    is_block: bool,
+    has_template: bool,
+    has_inverse: bool,
+    ctx: Value,
+    reg: Registry,
+) -> HelperCall needs { HelperProvider } fails { Error } {
+    let out_params: Vec<HelperParam> = Vec.with_capacity<HelperParam>(params.len())
+    for p in params {
+        let arg: EvalArg = eval_param_arg(mut st, p, ctx, reg)?
+        let is_missing: bool = eval_arg_is_missing(arg)
+        let rpath: Option<str> = eval_arg_raw(arg)
+        let val: Value = eval_arg_to_value(arg, ctx)?
+        out_params.push(HelperParam { value: move val, relative_path: move rpath, is_missing })
+    }
+    let out_hash: Vec<HashEntry> = Vec.with_capacity<HashEntry>(hash.len())
+    for hp in hash {
+        let arg: EvalArg = eval_param_arg(mut st, hp.value, ctx, reg)?
+        let is_missing: bool = eval_arg_is_missing(arg)
+        let rpath: Option<str> = eval_arg_raw(arg)
+        let val: Value = eval_arg_to_value(arg, ctx)?
+        out_hash.push(HashEntry {
+            key: hp.key.clone(),
+            param: HelperParam { value: move val, relative_path: move rpath, is_missing },
+        })
+    }
+    HelperCall {
+        name: name.clone(),
+        params: move out_params,
+        hash: move out_hash,
+        is_block,
+        has_template,
+        has_inverse,
+    }
+}
+
+/// Evaluate a subexpression `(helper args... hash...)` returning a `Value`.
+priv fn eval_subexpression(
+    mut st: EvalState,
+    sub: Subexpression,
+    ctx: Value,
+    reg: Registry,
+) -> Value needs { HelperProvider } fails { Error } {
+    if st.depth >= st.max_recursion_depth {
+        fail Error.new(.RecursionLimit, "maximum recursion depth (${st.max_recursion_depth}) exceeded")
+    }
+    st.depth += 1u64
+    defer { st.depth -= 1u64 }
+
+    let hname: str = expand_param_as_name(mut st, sub.name, ctx, reg)?
+
+    // 1. Custom helper via `HelperProvider`
+    if HelperProvider.has_helper(hname) {
+        let req = build_helper_call(
+            mut st,
+            hname,
+            sub.params.view_of(),
+            sub.hash.view_of(),
+            false,
+            false,
+            false,
+            ctx,
+            reg,
+        )?
+        match HelperProvider.call_helper(req)? {
+            .Value(v) => return v,
+            .Text { text, .. } => return .String(move text),
+            .Empty => return .Null,
+            .NotFound => {},
+            .RenderBody { .. } | .RenderInverse { .. } | .RenderBodyWith { .. } | .RepeatBody { .. } => {
+                return .Null
+            },
+        }
+    }
+
+    // 2. Built-in value helpers
+    if hname == "lookup" {
+        return eval_builtin_lookup(mut st, sub.params.view_of(), ctx, reg)?
+    }
+    if hname == "eq" || hname == "ne" || hname == "gt" || hname == "gte" || hname == "lt" || hname == "lte" {
+        let b: bool = eval_builtin_binary_cmp(mut st, hname, sub.params.view_of(), ctx, reg)?
+        return .Bool(b)
+    }
+    if hname == "not" {
+        let b: bool = eval_builtin_not(mut st, sub.params.view_of(), ctx, reg)?
+        return .Bool(b)
+    }
+    if hname == "and" {
+        let b: bool = eval_builtin_and(mut st, sub.params.view_of(), ctx, reg)?
+        return .Bool(b)
+    }
+    if hname == "or" {
+        let b: bool = eval_builtin_or(mut st, sub.params.view_of(), ctx, reg)?
+        return .Bool(b)
+    }
+    if hname == "len" {
+        let n: i64 = eval_builtin_len(mut st, sub.params.view_of(), ctx, reg)?
+        return .Int(n)
+    }
+    if hname == "log" {
+        eval_builtin_log(mut st, sub.params.view_of(), sub.hash.view_of(), ctx, reg)?
+        return .Null
+    }
+
+    // 3. `helperMissing` hook
+    if HelperProvider.has_helper(HELPER_MISSING_NAME) {
+        let req = build_helper_call(
+            mut st,
+            hname,
+            sub.params.view_of(),
+            sub.hash.view_of(),
+            false,
+            false,
+            false,
+            ctx,
+            reg,
+        )?
+        match HelperProvider.call_helper(req)? {
+            .Value(v) => return v,
+            .Text { text, .. } => return .String(move text),
+            .Empty => return .Null,
+            _ => {},
+        }
+    }
+
+    fail Error.new(.HelperNotFound, "helper \"$hname\" not found")
+}
+
+priv fn eval_builtin_lookup(
+    mut st: EvalState,
+    params: [Param],
+    ctx: Value,
+    reg: Registry,
+) -> Value needs { HelperProvider } fails { Error } {
+    if params.len() < 1u64 {
+        fail Error.new(.MissingParam, "param 0 not found for helper \"lookup\"")
+    }
+    if params.len() < 2u64 {
+        fail Error.new(.MissingParam, "param 1 not found for helper \"lookup\"")
+    }
+    let col_arg: EvalArg = eval_param_arg(mut st, params[0u64], ctx, reg)?
+    let key_arg: EvalArg = eval_param_arg(mut st, params[1u64], ctx, reg)?
+    let key_val: Value = eval_arg_to_value(key_arg, ctx)?
+
+    let found: Option<Value> = match col_arg {
+        .Missing { .. } => .None,
+        .CtxRef { path, .. } => match navigate_view_rec(ctx, path.view_of(), 0u64)? {
+            .Some(col_v) => lookup_in_value(col_v, key_val),
+            .None => .None,
+        },
+        .Owned { val, .. } => lookup_in_value(val, key_val),
+    }
+
+    match move found {
+        .Some(v) => v,
+        .None => {
+            if st.strict_mode {
+                fail Error.new(.StrictModeError, "lookup key not found in strict mode")
+            }
+            .Null
+        },
+    }
+}
+
+priv fn lookup_in_value(col: Value, key: Value) -> Option<Value> {
+    match (col, key) {
+        (.Array(items), .Int(n)) => {
+            if n < 0i64 {
+                .None
+            } else {
+                match items.get_view(n.to_u64()) {
+                    .Some(v) => .Some(v.to_owned()),
+                    .None => .None,
+                }
+            }
+        },
+        (.Array(items), .String(s)) => match parse_canonical_u64(s) {
+            .Some(idx) => match items.get_view(idx) {
+                .Some(v) => .Some(v.to_owned()),
+                .None => .None,
+            },
+            .None => .None,
+        },
+        (.Object(_), .String(k)) => match col.get_view(k) {
+            .Some(v) => .Some(v.to_owned()),
+            .None => .None,
+        },
+        (.Object(_), .Int(_)) | (.Object(_), .Float(_)) => {
+            let ks: str = key.render_str()
+            match col.get_view(ks) {
+                .Some(v) => .Some(v.to_owned()),
+                .None => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn eval_builtin_binary_cmp(
+    mut st: EvalState,
+    name: str,
+    params: [Param],
+    ctx: Value,
+    reg: Registry,
+) -> bool needs { HelperProvider } fails { Error } {
+    if params.len() < 1u64 {
+        fail Error.new(.MissingParam, "param 0 not found for helper \"$name\"")
+    }
+    if params.len() < 2u64 {
+        fail Error.new(.MissingParam, "param 1 not found for helper \"$name\"")
+    }
+    let a_arg: EvalArg = eval_param_arg(mut st, params[0u64], ctx, reg)?
+    if st.strict_mode && eval_arg_is_missing(a_arg) {
+        fail Error.new(.MissingParam, "param 0 missing in strict mode for helper \"$name\"")
+    }
+    let b_arg: EvalArg = eval_param_arg(mut st, params[1u64], ctx, reg)?
+    if st.strict_mode && eval_arg_is_missing(b_arg) {
+        fail Error.new(.MissingParam, "param 1 missing in strict mode for helper \"$name\"")
+    }
+    let av: Value = eval_arg_to_value(a_arg, ctx)?
+    let bv: Value = eval_arg_to_value(b_arg, ctx)?
+    if name == "eq" {
+        value_eq(av, bv)
+    } else if name == "ne" {
+        !value_eq(av, bv)
+    } else if name == "gt" {
+        value_cmp(av, bv) is .Some(.Greater)
+    } else if name == "gte" {
+        match value_cmp(av, bv) {
+            .Some(.Greater) | .Some(.Equal) => true,
+            _ => false,
+        }
+    } else if name == "lt" {
+        value_cmp(av, bv) is .Some(.Less)
+    } else {
+        // lte
+        match value_cmp(av, bv) {
+            .Some(.Less) | .Some(.Equal) => true,
+            _ => false,
+        }
+    }
+}
+
+priv fn eval_builtin_not(
+    mut st: EvalState,
+    params: [Param],
+    ctx: Value,
+    reg: Registry,
+) -> bool needs { HelperProvider } fails { Error } {
+    if params.len() < 1u64 {
+        fail Error.new(.MissingParam, "param 0 not found for helper \"not\"")
+    }
+    let arg: EvalArg = eval_param_arg(mut st, params[0u64], ctx, reg)?
+    if st.strict_mode && eval_arg_is_missing(arg) {
+        fail Error.new(.MissingParam, "param 0 missing in strict mode for helper \"not\"")
+    }
+    !eval_arg_truthy(arg, ctx, false)?
+}
+
+priv fn eval_builtin_and(
+    mut st: EvalState,
+    params: [Param],
+    ctx: Value,
+    reg: Registry,
+) -> bool needs { HelperProvider } fails { Error } {
+    let all_true: bool = true
+    for p in params {
+        let arg: EvalArg = eval_param_arg(mut st, p, ctx, reg)?
+        if !eval_arg_truthy(arg, ctx, false)? {
+            all_true = false
+        }
+    }
+    all_true
+}
+
+priv fn eval_builtin_or(
+    mut st: EvalState,
+    params: [Param],
+    ctx: Value,
+    reg: Registry,
+) -> bool needs { HelperProvider } fails { Error } {
+    let any_true: bool = false
+    for p in params {
+        let arg: EvalArg = eval_param_arg(mut st, p, ctx, reg)?
+        if eval_arg_truthy(arg, ctx, false)? {
+            any_true = true
+        }
+    }
+    any_true
+}
+
+priv fn eval_builtin_len(
+    mut st: EvalState,
+    params: [Param],
+    ctx: Value,
+    reg: Registry,
+) -> i64 needs { HelperProvider } fails { Error } {
+    if params.len() < 1u64 {
+        fail Error.new(.MissingParam, "param 0 not found for helper \"len\"")
+    }
+    let arg: EvalArg = eval_param_arg(mut st, params[0u64], ctx, reg)?
+    let n: u64 = match arg {
+        .Missing { .. } => 0u64,
+        .Owned { val, .. } => val.len(),
+        .CtxRef { path, .. } => match navigate_view_rec(ctx, path.view_of(), 0u64)? {
+            .Some(v) => v.len(),
+            .None => 0u64,
+        },
+    }
+    n.to_i64()
+}
+
+priv fn is_valid_log_level(level: str) -> bool {
+    let lo: str = std.text.lower(level)
+    lo == "error" || lo == "warn" || lo == "info" || lo == "debug" || lo == "trace"
+}
+
+priv fn eval_builtin_log(
+    mut st: EvalState,
+    params: [Param],
+    hash: [HashParam],
+    ctx: Value,
+    reg: Registry,
+) needs { HelperProvider } fails { Error } {
+    for p in params {
+        let _ = eval_param_arg(mut st, p, ctx, reg)?
+    }
+    let level: str = "info"
+    for hp in hash {
+        let arg: EvalArg = eval_param_arg(mut st, hp.value, ctx, reg)?
+        if hp.key == "level" {
+            let v: Value = eval_arg_to_value(arg, ctx)?
+            if v is .String(s) {
+                level = s
+            }
+        }
+    }
+    if !is_valid_log_level(level) {
+        fail Error.new(.InvalidLoggingLevel, "invalid logging level \"$level\"")
+    }
+}
+
+priv fn eval_hash_bool(
+    mut st: EvalState,
+    hash: [HashParam],
+    key: str,
+    ctx: Value,
+    reg: Registry,
+) -> bool needs { HelperProvider } fails { Error } {
+    for hp in hash {
+        if hp.key == key {
+            let arg: EvalArg = eval_param_arg(mut st, hp.value, ctx, reg)?
+            let v: Value = eval_arg_to_value(arg, ctx)?
+            if v is .Bool(b) {
+                return b
+            }
+        }
+    }
+    false
+}
+
+// ============================================================================
+// Block Helpers (`if`, `unless`, `each`, `with`, `raw`, Mustache sections)
+// ============================================================================
+
+priv fn eval_each_block(
+    mut st: EvalState,
+    ht: HelperCallNode,
+    ctx: Value,
+    reg: Registry,
+    mut out: std.text.Builder,
+) needs { HelperProvider } fails { Error } {
+    if ht.params.len() < 1u64 {
+        fail Error.new(.MissingParam, "param 0 not found for helper \"each\"")
+    }
+    let .Some(body) = ht.template else { return }
+    let arg: EvalArg = eval_param_arg(mut st, ht.params[0u64], ctx, reg)?
+
+    // Fast path: zero-copy iteration when `arg` points directly into root `ctx`!
+    if arg is .CtxRef { path, raw } {
+        // Inspect kind & length directly via borrowed view of `ctx`
+        let kind_len: (u8, u64) = match navigate_view_rec(ctx, path.view_of(), 0u64)? {
+            .Some(.Array(items)) => (1u8, items.len()),
+            .Some(.Object(entries)) => (2u8, entries.len()),
+            _ => (0u8, 0u64),
+        }
+        let kind: u8 = kind_len.0
+        let count: u64 = kind_len.1
+
+        if kind == 1u8 && (count > 0u64 || ht.inverse is .None) {
+            if count == 0u64 { return }
+            let frame = BlockFrame.new()
+            append_base_segs(mut frame.base_path, path.view_of())
+            frame.base_path.push(.Index(0u64))
+            st.blocks.push(move frame)
+            defer { pop_block_frame(mut st) }
+
+            let top: u64 = st.blocks.len() - 1u64
+            let last_seg: u64 = st.blocks[top].base_path.len() - 1u64
+            let i: u64 = 0u64
+            while i < count {
+                let is_first: bool = i == 0u64
+                let is_last: bool = i + 1u64 == count
+                frame_set_local(mut st.blocks[top], "first", .Bool(is_first))
+                frame_set_local(mut st.blocks[top], "last", .Bool(is_last))
+                frame_set_local(mut st.blocks[top], "index", .Int(i.to_i64()))
+                st.blocks[top].base_path[last_seg] = .Index(i)
+
+                match ht.block_param {
+                    .Some(.Single(bp1)) => {
+                        st.blocks[top].block_params.clear()
+                        frame_set_param(mut st.blocks[top], bp1, .RelPath([]))
+                    },
+                    .Some(.Pair { first, second }) => {
+                        st.blocks[top].block_params.clear()
+                        frame_set_param(mut st.blocks[top], first, .RelPath([]))
+                        frame_set_param(mut st.blocks[top], second, .OwnedVal(.Int(i.to_i64())))
+                    },
+                    .None => {},
+                }
+
+                eval_template_ast(mut st, body, ctx, reg, mut out)?
+                i += 1u64
+            }
+            return
+        }
+
+        if kind == 2u8 && (count > 0u64 || ht.inverse is .None) {
+            if count == 0u64 { return }
+            // Collect key names once (SSO inline for keys <= 23 bytes); values stay zero-copy in `ctx`!
+            let keys: Vec<str> = Vec.with_capacity<str>(count)
+            if navigate_view_rec(ctx, path.view_of(), 0u64)? is .Some(.Object(entries)) {
+                for e in entries {
+                    keys.push(e.key.clone())
+                }
+            }
+            let frame = BlockFrame.new()
+            append_base_segs(mut frame.base_path, path.view_of())
+            frame.base_path.push(.Key(""))
+            st.blocks.push(move frame)
+            defer { pop_block_frame(mut st) }
+
+            let top: u64 = st.blocks.len() - 1u64
+            let last_seg: u64 = st.blocks[top].base_path.len() - 1u64
+            let i: u64 = 0u64
+            while i < count {
+                let is_first: bool = i == 0u64
+                let is_last: bool = i + 1u64 == count
+                let k: view str = keys[i]
+                frame_set_local(mut st.blocks[top], "first", .Bool(is_first))
+                frame_set_local(mut st.blocks[top], "last", .Bool(is_last))
+                frame_set_local(mut st.blocks[top], "key", .String(k.to_owned()))
+                frame_set_local(mut st.blocks[top], "index", .Int(i.to_i64()))
+                st.blocks[top].base_path[last_seg] = .Key(k.to_owned())
+
+                match ht.block_param {
+                    .Some(.Single(bp1)) => {
+                        st.blocks[top].block_params.clear()
+                        frame_set_param(mut st.blocks[top], bp1, .RelPath([]))
+                    },
+                    .Some(.Pair { first, second }) => {
+                        st.blocks[top].block_params.clear()
+                        frame_set_param(mut st.blocks[top], first, .RelPath([]))
+                        frame_set_param(mut st.blocks[top], second, .OwnedVal(.String(k.to_owned())))
+                    },
+                    .None => {},
+                }
+
+                eval_template_ast(mut st, body, ctx, reg, mut out)?
+                i += 1u64
+            }
+            return
+        }
+
+        // Empty with `inverse` or non-iterable
+        if ht.inverse is .Some(else_tpl) {
+            eval_template_ast(mut st, else_tpl, ctx, reg, mut out)?
+        } else if st.strict_mode {
+            let pmsg: str = match raw { .Some(s) => s.clone(), .None => "each" }
+            fail Error.new(.StrictModeError, "cannot iterate over \"$pmsg\" in strict mode")
+        }
+        return
+    }
+
+    // Derived/owned value path (e.g., `{{#each (range 3)}}` or `{{#each [1, 2]}}`)
+    let raw_opt: Option<str> = eval_arg_raw(arg)
+    let owned_val: Value = eval_arg_to_value(arg, ctx)?
+    match move owned_val {
+        .Array(items) if !items.is_empty() || ht.inverse is .None => {
+            let count: u64 = items.len()
+            if count == 0u64 { return }
+            st.blocks.push(BlockFrame.new())
+            defer { pop_block_frame(mut st) }
+            let top: u64 = st.blocks.len() - 1u64
+            let i: u64 = 0u64
+            for item in move items {
+                let is_first: bool = i == 0u64
+                let is_last: bool = i + 1u64 == count
+                frame_set_local(mut st.blocks[top], "first", .Bool(is_first))
+                frame_set_local(mut st.blocks[top], "last", .Bool(is_last))
+                frame_set_local(mut st.blocks[top], "index", .Int(i.to_i64()))
+                match ht.block_param {
+                    .Some(.Single(bp1)) => {
+                        st.blocks[top].block_params.clear()
+                        frame_set_param(mut st.blocks[top], bp1, .OwnedVal(item.clone()))
+                    },
+                    .Some(.Pair { first, second }) => {
+                        st.blocks[top].block_params.clear()
+                        frame_set_param(mut st.blocks[top], first, .OwnedVal(item.clone()))
+                        frame_set_param(mut st.blocks[top], second, .OwnedVal(.Int(i.to_i64())))
+                    },
+                    .None => {},
+                }
+                st.blocks[top].base_value = .Some(move item)
+                eval_template_ast(mut st, body, ctx, reg, mut out)?
+                i += 1u64
+            }
+        },
+        .Object(entries) if !entries.is_empty() || ht.inverse is .None => {
+            let count: u64 = entries.len()
+            if count == 0u64 { return }
+            st.blocks.push(BlockFrame.new())
+            defer { pop_block_frame(mut st) }
+            let top: u64 = st.blocks.len() - 1u64
+            let i: u64 = 0u64
+            for entry in move entries {
+                let is_first: bool = i == 0u64
+                let is_last: bool = i + 1u64 == count
+                frame_set_local(mut st.blocks[top], "first", .Bool(is_first))
+                frame_set_local(mut st.blocks[top], "last", .Bool(is_last))
+                frame_set_local(mut st.blocks[top], "key", .String(entry.key.clone()))
+                frame_set_local(mut st.blocks[top], "index", .Int(i.to_i64()))
+                match ht.block_param {
+                    .Some(.Single(bp1)) => {
+                        st.blocks[top].block_params.clear()
+                        frame_set_param(mut st.blocks[top], bp1, .OwnedVal(entry.value.clone()))
+                    },
+                    .Some(.Pair { first, second }) => {
+                        st.blocks[top].block_params.clear()
+                        frame_set_param(mut st.blocks[top], first, .OwnedVal(entry.value.clone()))
+                        frame_set_param(mut st.blocks[top], second, .OwnedVal(.String(entry.key.clone())))
+                    },
+                    .None => {},
+                }
+                st.blocks[top].base_value = .Some(move entry.value)
+                eval_template_ast(mut st, body, ctx, reg, mut out)?
+                i += 1u64
+            }
+        },
+        _ => {
+            if ht.inverse is .Some(else_tpl) {
+                eval_template_ast(mut st, else_tpl, ctx, reg, mut out)?
+            } else if st.strict_mode {
+                let pmsg: str = match raw_opt { .Some(s) => s, .None => "each" }
+                fail Error.new(.StrictModeError, "cannot iterate over \"$pmsg\" in strict mode")
+            }
+        },
+    }
+}
+
+priv fn eval_with_block(
+    mut st: EvalState,
+    ht: HelperCallNode,
+    ctx: Value,
+    reg: Registry,
+    mut out: std.text.Builder,
+) needs { HelperProvider } fails { Error } {
+    if ht.params.len() < 1u64 {
+        fail Error.new(.MissingParam, "param 0 not found for helper \"with\"")
+    }
+    let arg: EvalArg = eval_param_arg(mut st, ht.params[0u64], ctx, reg)?
+    if eval_arg_truthy(arg, ctx, false)? {
+        let frame = BlockFrame.new()
+        // Inherit enclosing block's local variables (`@key`, `@index`, `@first`, `@last`) — issue #592
+        let parent_idx: u64 = st.blocks.len() - 1u64
+        for lv in st.blocks[parent_idx].local_vars {
+            frame.local_vars.push(lv.clone())
+        }
+        match move arg {
+            .CtxRef { path, .. } => {
+                append_base_segs(mut frame.base_path, path.view_of())
+                if ht.block_param is .Some(.Single(bp)) {
+                    frame_set_param(mut frame, bp, .RelPath([]))
+                } else if ht.block_param is .Some(.Pair { first, .. }) {
+                    frame_set_param(mut frame, first, .RelPath([]))
+                }
+            },
+            .Owned { val, .. } => {
+                if ht.block_param is .Some(.Single(bp)) {
+                    frame_set_param(mut frame, bp, .OwnedVal(val.clone()))
+                } else if ht.block_param is .Some(.Pair { first, .. }) {
+                    frame_set_param(mut frame, first, .OwnedVal(val.clone()))
+                }
+                frame.base_value = .Some(move val)
+            },
+            .Missing { .. } => {},
+        }
+        st.blocks.push(move frame)
+        defer { pop_block_frame(mut st) }
+        if ht.template is .Some(body) {
+            eval_template_ast(mut st, body, ctx, reg, mut out)?
+        }
+    } else if ht.inverse is .Some(else_tpl) {
+        eval_template_ast(mut st, else_tpl, ctx, reg, mut out)?
+    } else if st.strict_mode {
+        let pmsg: str = match eval_arg_raw(arg) { .Some(s) => s, .None => "with" }
+        fail Error.new(.StrictModeError, "variable \"$pmsg\" not found in strict mode")
+    }
+}
+
+/// Evaluate a Mustache section `{{#section}}...{{/section}}` or inverted section `{{^section}}...{{/section}}`.
+priv fn eval_mustache_section(
+    mut st: EvalState,
+    ht: HelperCallNode,
+    ctx: Value,
+    reg: Registry,
+    mut out: std.text.Builder,
+) needs { HelperProvider } fails { Error } {
+    let arg: EvalArg = eval_param_arg(mut st, ht.name, ctx, reg)?
+    let truthy: bool = eval_arg_truthy(arg, ctx, false)?
+
+    if ht.is_inverted_section {
+        if !truthy {
+            if ht.template is .Some(body) {
+                eval_template_ast(mut st, body, ctx, reg, mut out)?
+            }
+        } else if ht.inverse is .Some(else_tpl) {
+            eval_template_ast(mut st, else_tpl, ctx, reg, mut out)?
+        }
+        return
+    }
+
+    if !truthy {
+        if ht.inverse is .Some(else_tpl) {
+            eval_template_ast(mut st, else_tpl, ctx, reg, mut out)?
+        } else if st.strict_mode && eval_arg_is_missing(arg) {
+            let pmsg: str = match eval_arg_raw(arg) { .Some(s) => s, .None => "section" }
+            fail Error.new(.StrictModeError, "variable \"$pmsg\" not found in strict mode")
+        }
+        return
+    }
+
+    let .Some(body) = ht.template else { return }
+
+    // Truthy section: Bool(true) keeps current context; Array iterates; Object/scalar pushes new scope.
+    if arg is .CtxRef { path, .. } {
+        let kind_len: (u8, u64) = match navigate_view_rec(ctx, path.view_of(), 0u64)? {
+            .Some(.Bool(_)) => (3u8, 0u64),
+            .Some(.Array(items)) => (1u8, items.len()),
+            _ => (2u8, 0u64),
+        }
+        if kind_len.0 == 3u8 {
+            eval_template_ast(mut st, body, ctx, reg, mut out)?
+            return
+        }
+        if kind_len.0 == 1u8 {
+            let count: u64 = kind_len.1
+            let frame = BlockFrame.new()
+            append_base_segs(mut frame.base_path, path.view_of())
+            frame.base_path.push(.Index(0u64))
+            st.blocks.push(move frame)
+            defer { pop_block_frame(mut st) }
+            let top: u64 = st.blocks.len() - 1u64
+            let last_seg: u64 = st.blocks[top].base_path.len() - 1u64
+            let i: u64 = 0u64
+            while i < count {
+                frame_set_local(mut st.blocks[top], "first", .Bool(i == 0u64))
+                frame_set_local(mut st.blocks[top], "last", .Bool(i + 1u64 == count))
+                frame_set_local(mut st.blocks[top], "index", .Int(i.to_i64()))
+                st.blocks[top].base_path[last_seg] = .Index(i)
+                eval_template_ast(mut st, body, ctx, reg, mut out)?
+                i += 1u64
+            }
+            return
+        }
+        // Object or non-bool scalar: push block frame with `base_path`
+        let frame = BlockFrame.new()
+        let parent_idx: u64 = st.blocks.len() - 1u64
+        for lv in st.blocks[parent_idx].local_vars {
+            frame.local_vars.push(lv.clone())
+        }
+        append_base_segs(mut frame.base_path, path.view_of())
+        st.blocks.push(move frame)
+        defer { pop_block_frame(mut st) }
+        eval_template_ast(mut st, body, ctx, reg, mut out)?
+        return
+    }
+
+    let owned_val: Value = eval_arg_to_value(arg, ctx)?
+    match move owned_val {
+        .Bool(_) => eval_template_ast(mut st, body, ctx, reg, mut out)?,
+        .Array(items) => {
+            let count: u64 = items.len()
+            st.blocks.push(BlockFrame.new())
+            defer { pop_block_frame(mut st) }
+            let top: u64 = st.blocks.len() - 1u64
+            let i: u64 = 0u64
+            for item in move items {
+                frame_set_local(mut st.blocks[top], "first", .Bool(i == 0u64))
+                frame_set_local(mut st.blocks[top], "last", .Bool(i + 1u64 == count))
+                frame_set_local(mut st.blocks[top], "index", .Int(i.to_i64()))
+                st.blocks[top].base_value = .Some(move item)
+                eval_template_ast(mut st, body, ctx, reg, mut out)?
+                i += 1u64
+            }
+        },
+        other => {
+            let frame = BlockFrame.new()
+            let parent_idx: u64 = st.blocks.len() - 1u64
+            for lv in st.blocks[parent_idx].local_vars {
+                frame.local_vars.push(lv.clone())
+            }
+            frame.base_value = .Some(move other)
+            st.blocks.push(move frame)
+            defer { pop_block_frame(mut st) }
+            eval_template_ast(mut st, body, ctx, reg, mut out)?
+        },
+    }
+}
+
+/// Dispatch a helper invocation (block or non-block) with indent-directive save/restore.
+priv fn eval_helper_node(
+    mut st: EvalState,
+    ht: HelperCallNode,
+    ctx: Value,
+    reg: Registry,
+    mut out: std.text.Builder,
+) needs { HelperProvider } fails { Error } {
+    if st.depth >= st.max_recursion_depth {
+        fail Error.new(.RecursionLimit, "maximum recursion depth (${st.max_recursion_depth}) exceeded")
+    }
+    st.depth += 1u64
+    defer { st.depth -= 1u64 }
+
+    let indent_before: bool = st.indent_before_write
+    let produced_before: bool = st.content_produced
+    st.content_produced = false
+    st.indent_before_write = indent_before || (ht.indent_before_write && st.trailing_newline)
+
+    eval_helper_node_inner(mut st, ht, ctx, reg, mut out)?
+
+    if st.content_produced {
+        st.indent_before_write = st.trailing_newline
+    } else {
+        st.content_produced = produced_before
+        st.indent_before_write = indent_before
+    }
+}
+
+priv fn apply_custom_helper_outcome(
+    mut st: EvalState,
+    move outcome: HelperOutcome,
+    ht: HelperCallNode,
+    ctx: Value,
+    reg: Registry,
+    mut out: std.text.Builder,
+) needs { HelperProvider } fails { Error } {
+    match move outcome {
+        .NotFound => {},
+        .Empty => {},
+        .Value(v) => write_value_indent_aware(mut st, v, true, mut out),
+        .Text { text, raw } => indent_aware_write(mut st, text, !raw, mut out),
+        .RenderBody { prefix, suffix } => {
+            if !prefix.is_empty() { indent_aware_write(mut st, prefix, false, mut out) }
+            if ht.template is .Some(body) {
+                eval_template_ast(mut st, body, ctx, reg, mut out)?
+            }
+            if !suffix.is_empty() { indent_aware_write(mut st, suffix, false, mut out) }
+        },
+        .RenderInverse { prefix, suffix } => {
+            if !prefix.is_empty() { indent_aware_write(mut st, prefix, false, mut out) }
+            if ht.inverse is .Some(else_tpl) {
+                eval_template_ast(mut st, else_tpl, ctx, reg, mut out)?
+            }
+            if !suffix.is_empty() { indent_aware_write(mut st, suffix, false, mut out) }
+        },
+        .RenderBodyWith { ctx: new_ctx, prefix, suffix } => {
+            if !prefix.is_empty() { indent_aware_write(mut st, prefix, false, mut out) }
+            let frame = BlockFrame.new()
+            let parent_idx: u64 = st.blocks.len() - 1u64
+            for lv in st.blocks[parent_idx].local_vars {
+                frame.local_vars.push(lv.clone())
+            }
+            frame.base_value = .Some(move new_ctx)
+            st.blocks.push(move frame)
+            defer { pop_block_frame(mut st) }
+            if ht.template is .Some(body) {
+                eval_template_ast(mut st, body, ctx, reg, mut out)?
+            }
+            if !suffix.is_empty() { indent_aware_write(mut st, suffix, false, mut out) }
+        },
+        .RepeatBody { count } => {
+            if count == 0u64 { return }
+            let .Some(body) = ht.template else { return }
+            let frame = BlockFrame.new()
+            let parent_idx: u64 = st.blocks.len() - 1u64
+            append_base_segs(mut frame.base_path, st.blocks[parent_idx].base_path.view_of())
+            if st.blocks[parent_idx].base_value is .Some(bv) {
+                frame.base_value = .Some(bv.clone())
+            }
+            st.blocks.push(move frame)
+            defer { pop_block_frame(mut st) }
+            let top: u64 = st.blocks.len() - 1u64
+            let i: u64 = 0u64
+            while i < count {
+                frame_set_local(mut st.blocks[top], "first", .Bool(i == 0u64))
+                frame_set_local(mut st.blocks[top], "last", .Bool(i + 1u64 == count))
+                frame_set_local(mut st.blocks[top], "index", .Int(i.to_i64()))
+                eval_template_ast(mut st, body, ctx, reg, mut out)?
+                i += 1u64
+            }
+        },
+    }
+}
+
+priv fn eval_helper_node_inner(
+    mut st: EvalState,
+    ht: HelperCallNode,
+    ctx: Value,
+    reg: Registry,
+    mut out: std.text.Builder,
+) needs { HelperProvider } fails { Error } {
+    // Mustache inverted section `{{^section}}...{{/section}}`
+    if ht.is_inverted_section {
+        eval_mustache_section(mut st, ht, ctx, reg, mut out)?
+        return
+    }
+
+    let hname: str = expand_param_as_name(mut st, ht.name, ctx, reg)?
+
+    // 1. Custom helpers via `HelperProvider` (takes precedence over built-ins)
+    if HelperProvider.has_helper(hname) {
+        let req = build_helper_call(
+            mut st,
+            hname,
+            ht.params.view_of(),
+            ht.hash.view_of(),
+            ht.is_block,
+            ht.template is .Some(_),
+            ht.inverse is .Some(_),
+            ctx,
+            reg,
+        )?
+        let outcome = HelperProvider.call_helper(req)?
+        if !(outcome is .NotFound) {
+            apply_custom_helper_outcome(mut st, move outcome, ht, ctx, reg, mut out)?
+            return
+        }
+    }
+
+    // 2. Built-in helpers
+    if hname == "if" || hname == "unless" {
+        if ht.params.len() < 1u64 {
+            fail Error.new(.MissingParam, "param 0 not found for helper \"$hname\"")
+        }
+        let arg: EvalArg = eval_param_arg(mut st, ht.params[0u64], ctx, reg)?
+        let inc_zero: bool = eval_hash_bool(mut st, ht.hash.view_of(), "includeZero", ctx, reg)?
+        let cond: bool = eval_arg_truthy(arg, ctx, inc_zero)?
+        let take_body: bool = if hname == "if" { cond } else { !cond }
+        if take_body {
+            if ht.template is .Some(body) {
+                eval_template_ast(mut st, body, ctx, reg, mut out)?
+            }
+        } else if ht.inverse is .Some(else_tpl) {
+            eval_template_ast(mut st, else_tpl, ctx, reg, mut out)?
+        }
+        return
+    }
+
+    if hname == "each" {
+        eval_each_block(mut st, ht, ctx, reg, mut out)?
+        return
+    }
+
+    if hname == "with" {
+        eval_with_block(mut st, ht, ctx, reg, mut out)?
+        return
+    }
+
+    if hname == "raw" {
+        if ht.template is .Some(body) {
+            eval_template_ast(mut st, body, ctx, reg, mut out)?
+        }
+        return
+    }
+
+    if hname == "lookup" {
+        let v: Value = eval_builtin_lookup(mut st, ht.params.view_of(), ctx, reg)?
+        write_value_indent_aware(mut st, v, true, mut out)
+        return
+    }
+
+    if hname == "log" {
+        eval_builtin_log(mut st, ht.params.view_of(), ht.hash.view_of(), ctx, reg)?
+        return
+    }
+
+    if hname == "len" {
+        let n: i64 = eval_builtin_len(mut st, ht.params.view_of(), ctx, reg)?
+        let tmp: str = ""
+        std.text.push_i64(mut tmp, n)
+        indent_aware_write(mut st, tmp, true, mut out)
+        return
+    }
+
+    if hname == "eq" || hname == "ne" || hname == "gt" || hname == "gte" || hname == "lt" || hname == "lte" {
+        let res: bool = eval_builtin_binary_cmp(mut st, hname, ht.params.view_of(), ctx, reg)?
+        if !ht.is_block {
+            indent_aware_write(mut st, if res { "true" } else { "false" }, true, mut out)
+        } else if res {
+            if ht.template is .Some(body) { eval_template_ast(mut st, body, ctx, reg, mut out)? }
+        } else if ht.inverse is .Some(else_tpl) {
+            eval_template_ast(mut st, else_tpl, ctx, reg, mut out)?
+        }
+        return
+    }
+
+    if hname == "not" {
+        let res: bool = eval_builtin_not(mut st, ht.params.view_of(), ctx, reg)?
+        if !ht.is_block {
+            indent_aware_write(mut st, if res { "true" } else { "false" }, true, mut out)
+        } else if res {
+            if ht.template is .Some(body) { eval_template_ast(mut st, body, ctx, reg, mut out)? }
+        } else if ht.inverse is .Some(else_tpl) {
+            eval_template_ast(mut st, else_tpl, ctx, reg, mut out)?
+        }
+        return
+    }
+
+    if hname == "and" || hname == "or" {
+        let res: bool = if hname == "and" {
+            eval_builtin_and(mut st, ht.params.view_of(), ctx, reg)?
+        } else {
+            eval_builtin_or(mut st, ht.params.view_of(), ctx, reg)?
+        }
+        if !ht.is_block {
+            indent_aware_write(mut st, if res { "true" } else { "false" }, true, mut out)
+        } else if res {
+            if ht.template is .Some(body) { eval_template_ast(mut st, body, ctx, reg, mut out)? }
+        } else if ht.inverse is .Some(else_tpl) {
+            eval_template_ast(mut st, else_tpl, ctx, reg, mut out)?
+        }
+        return
+    }
+
+    // 3. `blockHelperMissing` / `helperMissing` hooks
+    let hook_name: str = if ht.is_block { BLOCK_HELPER_MISSING_NAME } else { HELPER_MISSING_NAME }
+    if HelperProvider.has_helper(hook_name) {
+        let req = build_helper_call(
+            mut st,
+            hname,
+            ht.params.view_of(),
+            ht.hash.view_of(),
+            ht.is_block,
+            ht.template is .Some(_),
+            ht.inverse is .Some(_),
+            ctx,
+            reg,
+        )?
+        let outcome = HelperProvider.call_helper(req)?
+        if !(outcome is .NotFound) {
+            apply_custom_helper_outcome(mut st, move outcome, ht, ctx, reg, mut out)?
+            return
+        }
+    }
+
+    // 4. Mustache section fallback for bare `{{#section}}...{{/section}}` with no args
+    if ht.is_block && st.mustache_sections && ht.params.is_empty() && ht.hash.is_empty() && ht.block_param is .None {
+        eval_mustache_section(mut st, ht, ctx, reg, mut out)?
+        return
+    }
+
+    fail Error.new(.HelperNotFound, "helper \"$hname\" not found")
+}
+
+// ============================================================================
+// Decorators (`{{#*inline "name"}}`) & Partials (`{{> ...}}`, `{{#> ...}}`)
+// ============================================================================
+
+priv fn eval_decorator_node(
+    mut st: EvalState,
+    dt: DecoratorNode,
+    ctx: Value,
+    reg: Registry,
+) needs { HelperProvider } fails { Error } {
+    let dname: str = expand_param_as_name(mut st, dt.name, ctx, reg)?
+    if dname == "inline" {
+        if dt.params.len() < 1u64 {
+            fail Error.new(.MissingParam, "param 0 not found for decorator \"inline\"")
+        }
+        let arg: EvalArg = eval_param_arg(mut st, dt.params[0u64], ctx, reg)?
+        let val: Value = eval_arg_to_value(arg, ctx)?
+        let partial_name: str = match move val {
+            .String(s) => move s,
+            _ => fail Error.new(.InvalidParamType, "decorator \"inline\" expects a string name"),
+        }
+        let .Some(body) = dt.template else {
+            fail Error.new(.BlockContentRequired, "decorator \"inline\" requires block content")
+        }
+        let top: u64 = st.blocks.len() - 1u64
+        frame_set_partial(mut st.blocks[top], partial_name, body.clone())
+        return
+    }
+    fail Error.new(.DecoratorNotFound, "decorator \"$dname\" not found")
+}
+
+/// Find an inline partial in the block stack (innermost to outermost), returning `(frame_idx, slot_idx)`.
+priv fn find_inline_partial(blocks: [BlockFrame], name: str) -> Option<(u64, u64)> {
+    let f: u64 = blocks.len()
+    while f > 0u64 {
+        f -= 1u64
+        let pn: u64 = blocks[f].local_partials.len()
+        let j: u64 = 0u64
+        while j < pn {
+            if blocks[f].local_partials[j].name == name {
+                return .Some((f, j))
+            }
+            j += 1u64
+        }
+    }
+    .None
+}
+
+priv fn eval_partial_node(
+    mut st: EvalState,
+    dt: DecoratorNode,
+    ctx: Value,
+    reg: Registry,
+    mut out: std.text.Builder,
+) needs { HelperProvider } fails { Error } {
+    if st.depth >= st.max_recursion_depth {
+        fail Error.new(.RecursionLimit, "maximum recursion depth (${st.max_recursion_depth}) exceeded")
+    }
+    st.depth += 1u64
+    defer { st.depth -= 1u64 }
+
+    let tname: str = expand_param_as_name(mut st, dt.name, ctx, reg)?
+
+    let prev_template: Option<str> = match st.current_template {
+        .Some(s) => .Some(s.clone()),
+        .None => .None,
+    }
+    let prev_indent: Option<str> = match st.indent_string {
+        .Some(s) => .Some(s.clone()),
+        .None => .None,
+    }
+    let prev_indent_before: bool = st.indent_before_write
+    let prev_produced: bool = st.content_produced
+
+    // Compute combined indent string (enclosing partial indent + this partial call's indent)
+    let combined_indent: Option<str> = match (prev_indent, dt.indent) {
+        (.None, .None) => .None,
+        (.Some(a), .None) => .Some(a.clone()),
+        (.None, .Some(b)) => .Some(b.clone()),
+        (.Some(a), .Some(b)) => {
+            let s: str = a.clone()
+            s.push(b)
+            .Some(move s)
+        },
+    }
+
+    st.indent_before_write = prev_indent_before
+        || (dt.indent_before_write && (st.trailing_newline || dt.indent is .Some(_)))
+    st.content_produced = false
+
+    // Self-inclusion check (matching `handlebars-rust`)
+    if prev_template is .Some(cur) {
+        if cur == tname {
+            fail Error.new(.CannotIncludeSelf, "template \"$tname\" cannot include itself")
+        }
+    }
+
+    // Special case: `{{> @partial-block}}`
+    if tname == PARTIAL_BLOCK_NAME {
+        let pblen: u64 = st.partial_block_stack.len()
+        if pblen > 0u64 {
+            let pb_opt: Option<str> = match st.partial_block_stack[pblen - 1u64] {
+                .Some(content) => .Some(content.clone()),
+                .None => .None,
+            }
+            if pb_opt is .Some(content) {
+                indent_aware_write(mut st, content, false, mut out)
+                finalize_partial_indent_state(mut st, prev_produced, prev_indent_before)
+                return
+            }
+        }
+        if dt.template is .Some(fallback) {
+            eval_template_ast(mut st, fallback, ctx, reg, mut out)?
+            st.current_template = prev_template
+            st.indent_string = prev_indent
+            finalize_partial_indent_state(mut st, prev_produced, prev_indent_before)
+            return
+        }
+        fail Error.new(.PartialBlockNotFound, "`@partial-block` not found in current scope")
+    }
+
+    // Evaluate hash arguments and optional context param BEFORE pushing partial block
+    let hash_entries: Vec<HashEntry> = Vec.with_capacity<HashEntry>(dt.hash.len())
+    for hp in dt.hash {
+        let arg: EvalArg = eval_param_arg(mut st, hp.value, ctx, reg)?
+        let is_missing: bool = eval_arg_is_missing(arg)
+        let rpath: Option<str> = eval_arg_raw(arg)
+        let val: Value = eval_arg_to_value(arg, ctx)?
+        hash_entries.push(HashEntry {
+            key: hp.key.clone(),
+            param: HelperParam { value: move val, relative_path: move rpath, is_missing },
+        })
+    }
+
+    let param0_opt: Option<EvalArg> = if dt.params.len() > 0u64 {
+        .Some(eval_param_arg(mut st, dt.params[0u64], ctx, reg)?)
+    } else {
+        .None
+    }
+
+    // Locate partial: inline partials first, then registry templates (zero-copy `get_view_str`!)
+    let inline_hit: Option<(u64, u64)> = find_inline_partial(st.blocks.view_of(), tname)
+    let has_reg_partial: bool = inline_hit is .None && reg.templates.contains_str(tname)
+    let has_original_partial: bool = (inline_hit is .Some(_)) || has_reg_partial
+
+    if !has_original_partial && dt.template is .None {
+        fail Error.new(.PartialNotFound, "partial \"$tname\" not found")
+    }
+
+    // Build partial's BlockFrame (inheriting enclosing local vars `@key`/`@index`/`@first`/`@last` — issue #756)
+    let pframe = BlockFrame.new()
+    for he in hash_entries {
+        frame_set_param(mut pframe, he.key, .OwnedVal(he.param.value.clone()))
+    }
+    let parent_idx: u64 = st.blocks.len() - 1u64
+    for lv in st.blocks[parent_idx].local_vars {
+        pframe.local_vars.push(lv.clone())
+    }
+
+    if param0_opt is .None && hash_entries.is_empty() {
+        // Same context as caller: point directly at parent's `base_path` (0 copies of context data!)
+        append_base_segs(mut pframe.base_path, st.blocks[parent_idx].base_path.view_of())
+        if st.blocks[parent_idx].base_value is .Some(bv) {
+            pframe.base_value = .Some(bv.clone())
+        }
+    } else {
+        let base_val: Value = match move param0_opt {
+            .Some(arg0) => eval_arg_to_value(arg0, ctx)?,
+            .None => {
+                // Current block context value
+                if st.blocks[parent_idx].base_value is .Some(bv) {
+                    bv.clone()
+                } else {
+                    match navigate_view_rec(ctx, st.blocks[parent_idx].base_path.view_of(), 0u64)? {
+                        .Some(v) => v.to_owned(),
+                        .None => .Null,
+                    }
+                }
+            },
+        }
+        let merged: Value = merge_value_with_hash(base_val, hash_entries.view_of())
+        pframe.base_value = .Some(move merged)
+    }
+
+    st.blocks.push(move pframe)
+    defer { pop_block_frame(mut st) }
+
+    // If this is a partial block call (`{{#> partial}}...{{/partial}}`) and partial exists,
+    // render the inner block body (evaluating any `{{#*inline}}` inside it) into `partial_block_stack`.
+    if has_original_partial {
+        if dt.template is .Some(pb_tpl) {
+            let pb_out = std.text.Builder.with_capacity(pb_tpl.estimated_cap)
+            eval_template_ast(mut st, pb_tpl, ctx, reg, mut pb_out)?
+            st.partial_block_stack.push(.Some(pb_out.finish()))
+        } else {
+            st.partial_block_stack.push(.None)
+        }
+    } else {
+        st.partial_block_stack.push(.None)
+    }
+    defer { pop_partial_block_frame(mut st) }
+
+    st.indent_string = combined_indent
+
+    // Render partial (borrowing `TemplateAst` zero-copy from `reg.templates` when registered!)
+    if inline_hit is .Some((inf, ins)) {
+        let inline_ast: TemplateAst = st.blocks[inf].local_partials[ins].ast.clone()
+        eval_template_ast(mut st, inline_ast, ctx, reg, mut out)?
+    } else if has_reg_partial {
+        if reg.templates.get_view_str(tname) is .Some(tpl_view) {
+            eval_template_ast(mut st, tpl_view, ctx, reg, mut out)?
+        }
+    } else if dt.template is .Some(fallback_tpl) {
+        eval_template_ast(mut st, fallback_tpl, ctx, reg, mut out)?
+    }
+
+    let trailing_after: bool = st.trailing_newline
+    st.trailing_newline = trailing_after
+    st.current_template = prev_template
+    st.indent_string = prev_indent
+    finalize_partial_indent_state(mut st, prev_produced, prev_indent_before)
+}
+
+priv fn finalize_partial_indent_state(mut st: EvalState, prev_produced: bool, prev_indent_before: bool) {
+    if st.content_produced {
+        st.indent_before_write = st.trailing_newline
+    } else {
+        st.content_produced = prev_produced
+        st.indent_before_write = prev_indent_before
+    }
+}
+
+// ============================================================================
+// Core Template AST Walker
+// ============================================================================
+
+/// Evaluate a compiled `TemplateAst` directly into `out`, borrowing both `tpl` and `ctx` zero-copy!
+priv fn eval_template_ast(
+    mut st: EvalState,
+    tpl: TemplateAst,
+    ctx: Value,
+    reg: Registry,
+    mut out: std.text.Builder,
+) needs { HelperProvider } fails { Error } {
+    st.current_template = match tpl.name {
+        .Some(n) => .Some(n.clone()),
+        .None => .None,
+    }
+    let n: u64 = tpl.elements.len()
+    let i: u64 = 0u64
+    while i < n {
+        let ln: u32 = tpl.lines[i]
+        let cl: u32 = tpl.cols[i]
+        eval_element(mut st, tpl.elements[i], ctx, reg, mut out) catch {
+            e => fail e.with_location(tpl.name, ln, cl),
+        }
+        i += 1u64
+    }
+}
+
+priv fn eval_element(
+    mut st: EvalState,
+    el: TemplateElement,
+    ctx: Value,
+    reg: Registry,
+    mut out: std.text.Builder,
+) needs { HelperProvider } fails { Error } {
+    match el {
+        .RawString(s) => indent_aware_write(mut st, s, false, mut out),
+        .Comment(_) => {},
+        .Expression(ht) => eval_expr_element(mut st, ht.view(), false, ctx, reg, mut out)?,
+        .HtmlExpression(ht) => eval_expr_element(mut st, ht.view(), true, ctx, reg, mut out)?,
+        .HelperBlock(ht) => eval_helper_node(mut st, ht.view(), ctx, reg, mut out)?,
+        .DecoratorExpression(dt) | .DecoratorBlock(dt) => eval_decorator_node(mut st, dt.view(), ctx, reg)?,
+        .PartialExpression(dt) | .PartialBlock(dt) => eval_partial_node(mut st, dt.view(), ctx, reg, mut out)?,
+    }
+}
+
+priv fn eval_expr_element(
+    mut st: EvalState,
+    ht: HelperCallNode,
+    is_html: bool,
+    ctx: Value,
+    reg: Registry,
+    mut out: std.text.Builder,
+) needs { HelperProvider } fails { Error } {
+    let prev_disable: bool = st.disable_escape
+    if is_html {
+        st.disable_escape = true
+    }
+    defer { st.disable_escape = prev_disable }
+
+    // Subexpression at top-level expression position `{{ (gt 5 3) }}`
+    if ht.is_name_only() {
+        if ht.name is .Subexpression(sub) {
+            let v: Value = eval_subexpression(mut st, sub.view(), ctx, reg)?
+            write_value_indent_aware(mut st, v, true, mut out)
+            return
+        }
+        let hname: str = expand_param_as_name(mut st, ht.name, ctx, reg)?
+        if HelperProvider.has_helper(hname) || is_builtin_helper(hname) {
+            eval_helper_node(mut st, ht, ctx, reg, mut out)?
+            return
+        }
+        // Fast zero-copy variable lookup path (`{{a.b.c}}`, `{{this}}`, `{{@index}}`)
+        if ht.name is .Path(path) {
+            let rref: ResolvedRef = resolve_path_ref(st, ctx, path)?
+            if rref is .Missing {
+                if st.strict_mode {
+                    let raw_s: str = path.raw().to_owned()
+                    fail Error.new(.StrictModeError, "variable \"$raw_s\" not found in strict mode")
+                }
+                if HelperProvider.has_helper(HELPER_MISSING_NAME) {
+                    let req = build_helper_call(mut st, hname, [], [], false, false, false, ctx, reg)?
+                    let outcome = HelperProvider.call_helper(req)?
+                    if !(outcome is .NotFound) {
+                        apply_custom_helper_outcome(mut st, move outcome, ht, ctx, reg, mut out)?
+                    }
+                }
+                return
+            }
+            write_resolved_ref(mut st, ctx, rref, true, mut out)?
+            return
+        }
+        if ht.name is .Literal(v) {
+            write_value_indent_aware(mut st, v, true, mut out)
+            return
+        }
+        return
+    }
+
+    // Helper call with arguments or hash
+    eval_helper_node(mut st, ht, ctx, reg, mut out)?
+}

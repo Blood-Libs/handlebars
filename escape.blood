@@ -1,0 +1,165 @@
+/// Fast-path HTML escaping and indent-aware output writing for `handlebars`.
+namespace handlebars
+
+/// Return the Handlebars HTML entity replacement for `b`, or `""` if `b` needs no escaping.
+/// Matches Handlebars.js and `handlebars-rust`: `&`, `<`, `>`, `"`, `'`, `` ` ``, `=`.
+@inline
+priv fn html_escape_entity(b: u8) -> view str {
+    if b == '<' { "&lt;" }
+    else if b == '>' { "&gt;" }
+    else if b == '&' { "&amp;" }
+    else if b == '"' { "&quot;" }
+    else if b == '\'' { "&#x27;" }
+    else if b == '`' { "&#x60;" }
+    else if b == '=' { "&#x3D;" }
+    else { "" }
+}
+
+/// Fast ASCII range check: all 7 escaped bytes (`"`, `&`, `'`, `<`, `=`, `>`, `` ` ``) lie in `[34, 96]`.
+@inline
+@overflow(wrap)
+priv fn maybe_html_escape(b: u8) -> bool {
+    (b - 34u8) <= 62u8
+}
+
+/// Scan `s` for the first byte requiring HTML escaping, or `s.len()` if none (0 allocations).
+@inline
+priv fn find_first_html_escape(s: str) -> u64 {
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = bs[i]
+        if maybe_html_escape(b) {
+            if b == '<' || b == '>' || b == '&' || b == '"' || b == '\'' || b == '`' || b == '=' {
+                return i
+            }
+        }
+        i += 1u64
+    }
+    n
+}
+
+/// Escape HTML entities in `s` per Handlebars.js rules.
+/// Fast path: when `s` contains no escapable characters, returns `s.clone()` without allocating a builder.
+pub fn escape_html(s: str) -> str {
+    let first: u64 = find_first_html_escape(s)
+    let n: u64 = s.len()
+    if first == n {
+        return s.clone()
+    }
+    let out = std.text.Builder.with_capacity(n + (n >> 3u64) + 8u64)
+    push_html_escaped_from(mut out, s, first)
+    out.finish()
+}
+
+/// Append `s` into `out` with HTML escaping, starting escape scan at pre-found index `first` (0 intermediate allocs).
+priv fn push_html_escaped_from(mut out: std.text.Builder, s: str, first: u64) {
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    let start: u64 = 0u64
+    let i: u64 = first
+    while i < n {
+        let b: u8 = bs[i]
+        if maybe_html_escape(b) {
+            let rep: view str = html_escape_entity(b)
+            if !rep.is_empty() {
+                if start < i {
+                    out.push_str(s[start..i])
+                }
+                out.push_str(rep)
+                start = i + 1u64
+            }
+        }
+        i += 1u64
+    }
+    if start == 0u64 {
+        out.push_str(s)
+    } else if start < n {
+        out.push_str(s[start..n])
+    }
+}
+
+/// Append `s` into `out` with single-pass ASCII fast-path HTML escaping (0 allocations when clean).
+pub fn push_html_escaped(mut out: std.text.Builder, s: str) {
+    let first: u64 = find_first_html_escape(s)
+    if first == s.len() {
+        out.push_str(s)
+        return
+    }
+    push_html_escaped_from(mut out, s, first)
+}
+
+/// Append `s` into `out`, inserting `indent` after every `'\n'` that is not the final byte of `s`.
+priv fn push_indented(mut out: std.text.Builder, s: str, indent: str) {
+    let n: u64 = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let nl: u64 = std.text.find_byte_in(s, i, n, '\n')
+        if nl >= n {
+            out.push_str(s[i..n])
+            return
+        }
+        let next: u64 = nl + 1u64
+        out.push_str(s[i..next])
+        i = next
+        if i == n {
+            return
+        }
+        out.push_str(indent)
+    }
+}
+
+/// Append `s` into `out` with both HTML escaping and partial indentation in a single pass.
+priv fn push_html_escaped_indented(mut out: std.text.Builder, s: str, indent: str) {
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = bs[i]
+        if b == '\n' {
+            let next: u64 = i + 1u64
+            if start < next {
+                out.push_str(s[start..next])
+            }
+            if next < n {
+                out.push_str(indent)
+            }
+            start = next
+        } else if maybe_html_escape(b) {
+            let rep: view str = html_escape_entity(b)
+            if !rep.is_empty() {
+                if start < i {
+                    out.push_str(s[start..i])
+                }
+                out.push_str(rep)
+                start = i + 1u64
+            }
+        }
+        i += 1u64
+    }
+    if start == 0u64 {
+        out.push_str(s)
+    } else if start < n {
+        out.push_str(s[start..n])
+    }
+}
+
+/// Whether byte `b` is horizontal whitespace (`' '` or `'\t'`).
+@inline
+priv fn is_hspace(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+/// Whether byte `b` is a newline byte (`'\n'` or `'\r'`).
+@inline
+priv fn is_newline_byte(b: u8) -> bool {
+    b == '\n' || b == '\r'
+}
+
+/// Whether byte `b` is ASCII whitespace (`' '`, `'\t'`, `'\n'`, `'\r'`, `0x0b`, `0x0c`).
+@inline
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11u8 || b == 12u8
+}

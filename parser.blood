@@ -1,0 +1,1880 @@
+/// Single-pass UTF-8 lexer, path parser, and recursive-descent Handlebars/Mustache AST parser.
+namespace handlebars
+
+priv const MAX_PARSE_DEPTH: u64 = 128u64
+
+/// Compilation options affecting standalone whitespace and partial indentation.
+@derive(Copy, Eq)
+pub struct CompileOptions {
+    pub prevent_indent: bool = false
+    pub is_partial: bool = false
+}
+
+/// Open block frame maintained on the parser stack while scanning a template.
+priv enum OpenBlock {
+    Helper {
+        heads: Vec<HelperCallNode>
+        has_final_else: bool
+        open_line: u32
+        open_col: u32
+    }
+    Decorator {
+        node: DecoratorNode
+        open_line: u32
+        open_col: u32
+    }
+    Partial {
+        node: DecoratorNode
+        open_line: u32
+        open_col: u32
+    }
+}
+
+/// Incremental 1-based line/column tracker advancing monotonically over source bytes.
+@derive(Copy)
+priv struct LineIndex {
+    at: u64 = 0u64
+    line: u32 = 1u32
+    col: u32 = 1u32
+}
+
+priv fn LineIndex.advance_to(mut li: LineIndex, bs: [u8], target: u64) {
+    let lim: u64 = if target < bs.len() { target } else { bs.len() }
+    while li.at < lim {
+        if bs[li.at] == '\n' {
+            li.line += 1u32
+            li.col = 1u32
+        } else {
+            li.col += 1u32
+        }
+        li.at += 1u64
+    }
+}
+
+// ============================================================================
+// Character Classification & Whitespace Helpers
+// ============================================================================
+
+@inline
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+/// Handlebars `symbol_char`: ASCII alnum, `-`, `_`, `$`, `:`, or non-ASCII UTF-8 byte.
+@inline
+priv fn is_symbol_char(b: u8) -> bool {
+    is_ascii_alnum(b) || b == '-' || b == '_' || b == '$' || b == ':' || b >= 0x80u8
+}
+
+/// Handlebars `partial_symbol_char`: ASCII alnum, `-`, `_`, `@`, `/`, `.`, or non-ASCII UTF-8 byte.
+@inline
+priv fn is_partial_symbol_char(b: u8) -> bool {
+    is_ascii_alnum(b) || b == '-' || b == '_' || b == '@' || b == '/' || b == '.' || b >= 0x80u8
+}
+
+@inline
+priv fn starts_with_bytes(bs: [u8], pos: u64, pat: [u8]) -> bool {
+    let plen: u64 = pat.len()
+    if pos + plen > bs.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < plen {
+        if bs[pos + i] != pat[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@inline
+priv fn skip_ws(bs: [u8], mut pos: u64) {
+    let n: u64 = bs.len()
+    while pos < n && is_ascii_ws(bs[pos]) {
+        pos += 1u64
+    }
+}
+
+priv fn trim_end_all_ws(s: str) -> str {
+    let bs: [u8] = s
+    let hi: u64 = bs.len()
+    while hi > 0u64 && is_ascii_ws(bs[hi - 1u64]) {
+        hi -= 1u64
+    }
+    if hi == bs.len() { s.clone() } else { s[0u64..hi].clone() }
+}
+
+priv fn trim_start_all_ws(s: str) -> str {
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    let lo: u64 = 0u64
+    while lo < n && is_ascii_ws(bs[lo]) {
+        lo += 1u64
+    }
+    if lo == 0u64 { s.clone() } else { s[lo..n].clone() }
+}
+
+priv fn trim_end_hspace(s: str) -> str {
+    let bs: [u8] = s
+    let hi: u64 = bs.len()
+    while hi > 0u64 && is_hspace(bs[hi - 1u64]) {
+        hi -= 1u64
+    }
+    if hi == bs.len() { s.clone() } else { s[0u64..hi].clone() }
+}
+
+priv fn strip_leading_hspace_and_one_newline(s: str) -> str {
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    let lo: u64 = 0u64
+    while lo < n && is_hspace(bs[lo]) {
+        lo += 1u64
+    }
+    if lo < n {
+        if bs[lo] == '\r' {
+            lo += 1u64
+            if lo < n && bs[lo] == '\n' {
+                lo += 1u64
+            }
+        } else if bs[lo] == '\n' {
+            lo += 1u64
+        }
+    }
+    if lo == 0u64 { s.clone() } else { s[lo..n].clone() }
+}
+
+priv fn ends_with_empty_line(bs: [u8], end: u64) -> bool {
+    let i: u64 = end
+    while i > 0u64 && is_hspace(bs[i - 1u64]) {
+        i -= 1u64
+    }
+    i == 0u64 || is_newline_byte(bs[i - 1u64])
+}
+
+priv fn starts_with_empty_line(bs: [u8], start: u64) -> bool {
+    let n: u64 = bs.len()
+    let i: u64 = start
+    while i < n && is_hspace(bs[i]) {
+        i += 1u64
+    }
+    i < n && is_newline_byte(bs[i])
+}
+
+priv fn is_only_hspace_to_eof(bs: [u8], start: u64) -> bool {
+    let n: u64 = bs.len()
+    let i: u64 = start
+    while i < n && is_hspace(bs[i]) {
+        i += 1u64
+    }
+    i == n
+}
+
+priv fn find_trailing_hspace(src: str, end: u64) -> Option<str> {
+    let bs: [u8] = src
+    let i: u64 = end
+    while i > 0u64 && is_hspace(bs[i - 1u64]) {
+        i -= 1u64
+    }
+    if i < end {
+        .Some(src[i..end].clone())
+    } else {
+        .None
+    }
+}
+
+priv fn trim_prev_raw_all_ws(mut stack: Vec<TemplateAst>) {
+    let sn: u64 = stack.len()
+    if sn == 0u64 { return }
+    let en: u64 = stack[sn - 1u64].elements.len()
+    if en == 0u64 { return }
+    let last_idx: u64 = en - 1u64
+    if stack[sn - 1u64].elements[last_idx] is .RawString(s) {
+        let trimmed: str = trim_end_all_ws(s)
+        stack[sn - 1u64].elements[last_idx] = .RawString(move trimmed)
+    }
+}
+
+priv fn trim_prev_raw_hspace(mut stack: Vec<TemplateAst>) {
+    let sn: u64 = stack.len()
+    if sn == 0u64 { return }
+    let en: u64 = stack[sn - 1u64].elements.len()
+    if en == 0u64 { return }
+    let last_idx: u64 = en - 1u64
+    if stack[sn - 1u64].elements[last_idx] is .RawString(s) {
+        let trimmed: str = trim_end_hspace(s)
+        stack[sn - 1u64].elements[last_idx] = .RawString(move trimmed)
+    }
+}
+
+priv fn process_standalone(
+    mut stack: Vec<TemplateAst>,
+    bs: [u8],
+    tag_start: u64,
+    tag_end: u64,
+    trim_prev: bool,
+    is_partial: bool,
+) -> bool {
+    let with_trailing: bool = starts_with_empty_line(bs, tag_end)
+        || (!is_partial && is_only_hspace_to_eof(bs, tag_end))
+    if !with_trailing {
+        return false
+    }
+    let with_leading: bool = ends_with_empty_line(bs, tag_start)
+    if trim_prev && with_leading {
+        trim_prev_raw_hspace(mut stack)
+    }
+    tag_start == 0u64 || with_leading
+}
+
+priv fn apply_raw_trims(text: str, omit_pro_ws: bool, trim_line: bool) -> str {
+    if omit_pro_ws {
+        trim_start_all_ws(text)
+    } else if trim_line {
+        strip_leading_hspace_and_one_newline(text)
+    } else {
+        text.clone()
+    }
+}
+
+// ============================================================================
+// Standalone Path Parser (`Path.parse`)
+// ============================================================================
+
+/// Parse a standalone Handlebars JSON path string (e.g. `a.b/c`, `../x`, `@root.y`, `@../index`, `[foo bar]`).
+pub fn Path.parse(raw: str) -> Path fails { Error } {
+    let bs: [u8] = raw
+    let pos: u64 = 0u64
+    let path = parse_path_at(raw, bs, mut pos)?
+    if pos != bs.len() {
+        fail Error.new(.InvalidJsonPath, "invalid path \"$raw\"")
+    }
+    path
+}
+
+/// Parse a Handlebars path starting at `bs[pos]`, advancing `pos` past the path.
+priv fn parse_path_at(src: str, bs: [u8], mut pos: u64) -> Path fails { Error } {
+    let n: u64 = bs.len()
+    let start: u64 = pos
+    if pos >= n {
+        fail Error.new(.InvalidJsonPath, "empty path")
+    }
+
+    // Bare `.` (Mustache implicit iterator) unless followed by `.` (`..`) or `/` (`./`)
+    if bs[pos] == '.' {
+        if pos + 1u64 < n && bs[pos + 1u64] == '/' {
+            // `./...` explicit current context
+            pos += 2u64
+            let segs: Vec<PathSeg> = []
+            parse_path_segs(src, bs, mut pos, mut segs, true)?
+            return .Relative { segs: move segs, raw: src[start..pos].clone(), has_explicit_this: true }
+        } else if pos + 1u64 < n && bs[pos + 1u64] == '.' {
+            // `..` or `../...` handled below
+        } else {
+            pos += 1u64
+            return .Relative { segs: [], raw: ".", has_explicit_this: true }
+        }
+    }
+
+    // Leading `@root` or `@local` (`@index`, `@../index`, `@key`, `@first`, `@last`, `@level`)
+    if bs[pos] == '@' {
+        if starts_with_bytes(bs, pos, "@root") {
+            let after: u64 = pos + 5u64
+            if after >= n || (!is_symbol_char(bs[after]) && bs[after] != '.' && bs[after] != '/') {
+                pos = after
+                let segs: Vec<PathSeg> = [.Root]
+                return .Relative { segs: move segs, raw: "@root", has_explicit_this: false }
+            }
+            if bs[after] == '.' || bs[after] == '/' {
+                pos = after + 1u64
+                let segs: Vec<PathSeg> = [.Root]
+                parse_path_segs(src, bs, mut pos, mut segs, false)?
+                return .Relative { segs: move segs, raw: src[start..pos].clone(), has_explicit_this: false }
+            }
+        }
+        // Local variable: `@` followed by zero or more `../` (or `...`), then name
+        pos += 1u64
+        let level: u64 = 0u64
+        while pos + 2u64 < n && bs[pos] == '.' && bs[pos + 1u64] == '.'
+            && (bs[pos + 2u64] == '/' || bs[pos + 2u64] == '.')
+        {
+            level += 1u64
+            pos += 3u64
+        }
+        let local_name: str = parse_single_path_seg(src, bs, mut pos)?
+        // Special case: bare `@root` already handled; `@../root` stays local
+        return .Local { level, name: move local_name, raw: src[start..pos].clone() }
+    }
+
+    // Leading `this` (`this`, `this.x`, `this/x`, `this.[0]`)
+    let has_explicit_this: bool = false
+    let segs: Vec<PathSeg> = []
+    if starts_with_bytes(bs, pos, "this") {
+        let after: u64 = pos + 4u64
+        if after >= n || (!is_symbol_char(bs[after]) && bs[after] != '.' && bs[after] != '/') {
+            pos = after
+            return .Relative { segs: [], raw: "this", has_explicit_this: true }
+        }
+        if bs[after] == '.' || bs[after] == '/' {
+            has_explicit_this = true
+            pos = after + 1u64
+            parse_path_segs(src, bs, mut pos, mut segs, true)?
+            return .Relative { segs: move segs, raw: src[start..pos].clone(), has_explicit_this: true }
+        }
+    }
+
+    // Leading `..` / `../` chains (also supports Handlebars.js `../@index`!)
+    if pos + 1u64 < n && bs[pos] == '.' && bs[pos + 1u64] == '.' {
+        let up_count: u64 = 0u64
+        loop {
+            if pos + 1u64 < n && bs[pos] == '.' && bs[pos + 1u64] == '.' {
+                up_count += 1u64
+                pos += 2u64
+                if pos < n && (bs[pos] == '/' || bs[pos] == '.') {
+                    pos += 1u64
+                    continue
+                }
+                break
+            }
+            break
+        }
+        // `../@index` style local variable
+        if pos < n && bs[pos] == '@' {
+            pos += 1u64
+            let local_name: str = parse_single_path_seg(src, bs, mut pos)?
+            return .Local { level: up_count, name: move local_name, raw: src[start..pos].clone() }
+        }
+        let u: u64 = 0u64
+        while u < up_count {
+            segs.push(.Up)
+            u += 1u64
+        }
+        // Bare `..` or `../` with trailing segment
+        if pos < n && (is_symbol_char(bs[pos]) || bs[pos] == '[') {
+            parse_path_segs(src, bs, mut pos, mut segs, true)?
+        }
+        return .Relative { segs: move segs, raw: src[start..pos].clone(), has_explicit_this: true }
+    }
+
+    // Standard relative path `a.b.c`, `[foo bar].x`, etc.
+    parse_path_segs(src, bs, mut pos, mut segs, false)?
+    .Relative { segs: move segs, raw: src[start..pos].clone(), has_explicit_this }
+}
+
+priv fn parse_single_path_seg(src: str, bs: [u8], mut pos: u64) -> str fails { Error } {
+    let n: u64 = bs.len()
+    if pos >= n {
+        fail Error.new(.InvalidJsonPath, "expected path segment")
+    }
+    if bs[pos] == '[' {
+        pos += 1u64
+        let start: u64 = pos
+        while pos < n && bs[pos] != ']' {
+            pos += 1u64
+        }
+        if pos >= n {
+            fail Error.new(.InvalidJsonPath, "unclosed bracket segment `[` in path")
+        }
+        let name: str = src[start..pos].clone()
+        pos += 1u64
+        return name
+    }
+    if is_symbol_char(bs[pos]) {
+        let start: u64 = pos
+        while pos < n && is_symbol_char(bs[pos]) {
+            pos += 1u64
+        }
+        return src[start..pos].clone()
+    }
+    fail Error.new(.InvalidJsonPath, "unexpected character in path")
+}
+
+priv fn parse_path_segs(
+    src: str,
+    bs: [u8],
+    mut pos: u64,
+    mut segs: Vec<PathSeg>,
+    skip_bare_this: bool,
+) fails { Error } {
+    let first_seg: str = parse_single_path_seg(src, bs, mut pos)?
+    if !(skip_bare_this && first_seg == "this") {
+        segs.push(.Named(move first_seg))
+    }
+    let n: u64 = bs.len()
+    while pos < n && (bs[pos] == '.' || bs[pos] == '/') {
+        pos += 1u64
+        let next_seg: str = parse_single_path_seg(src, bs, mut pos)?
+        if next_seg != "this" {
+            segs.push(.Named(move next_seg))
+        }
+    }
+}
+
+// ============================================================================
+// Expression / Parameter / Literal / Subexpression Parsers
+// ============================================================================
+
+/// Check whether `bs[pos..]` is a tag closing delimiter (`}}`, `~}}`, `}~}`, `}}}`, `~}}}`, `}~}}`, `}}}}`, `~}}}}`).
+priv fn is_at_tag_end(bs: [u8], pos: u64, triple_mode: u8) -> bool {
+    let n: u64 = bs.len()
+    if pos >= n { return true }
+    if triple_mode == 1u8 {
+        // Legacy `{{{ ... }}}` or `{{{~ ... ~}}}`
+        starts_with_bytes(bs, pos, "}}}") || starts_with_bytes(bs, pos, "~}}}")
+    } else if triple_mode == 2u8 {
+        // Modern `{{~{ ... }~}}` or `{{~ { ... } ~}}`
+        if bs[pos] == '}' {
+            let p: u64 = pos + 1u64
+            skip_ws(bs, mut p)
+            return starts_with_bytes(bs, p, "}}")
+                || starts_with_bytes(bs, p, "~}}")
+                || starts_with_bytes(bs, p, "}~}")
+        }
+        false
+    } else if triple_mode == 3u8 {
+        // Raw block `{{{{ ... }}}}` or `{{{{~ ... ~}}}}`
+        starts_with_bytes(bs, pos, "}}}}") || starts_with_bytes(bs, pos, "~}}}}")
+    } else {
+        // Standard `{{ ... }}`, `{{~ ... ~}}`, `{~{ ... }~}`
+        starts_with_bytes(bs, pos, "}}")
+            || starts_with_bytes(bs, pos, "~}}")
+            || starts_with_bytes(bs, pos, "}~}")
+    }
+}
+
+/// Consume the closing delimiter and return `omit_pro_ws`.
+priv fn consume_tag_end(bs: [u8], mut pos: u64, triple_mode: u8) -> bool fails { Error } {
+    skip_ws(bs, mut pos)
+    if triple_mode == 1u8 {
+        if starts_with_bytes(bs, pos, "~}}}") {
+            pos += 4u64
+            return true
+        }
+        if starts_with_bytes(bs, pos, "}}}") {
+            pos += 3u64
+            return false
+        }
+        fail Error.new(.UnclosedTag, "expected `}}}` to close unescaped expression")
+    } else if triple_mode == 2u8 {
+        if pos >= bs.len() || bs[pos] != '}' {
+            fail Error.new(.UnclosedTag, "expected `}}}` to close unescaped expression")
+        }
+        pos += 1u64
+        skip_ws(bs, mut pos)
+        if starts_with_bytes(bs, pos, "~}}") {
+            pos += 3u64
+            return true
+        }
+        if starts_with_bytes(bs, pos, "}~}") {
+            pos += 3u64
+            return true
+        }
+        if starts_with_bytes(bs, pos, "}}") {
+            pos += 2u64
+            return false
+        }
+        fail Error.new(.UnclosedTag, "expected `}}` to close `{...}` expression")
+    } else if triple_mode == 3u8 {
+        if starts_with_bytes(bs, pos, "~}}}}") {
+            pos += 5u64
+            return true
+        }
+        if starts_with_bytes(bs, pos, "}}}}") {
+            pos += 4u64
+            return false
+        }
+        fail Error.new(.UnclosedTag, "expected `}}}}` to close raw block tag")
+    } else {
+        if starts_with_bytes(bs, pos, "~}}") {
+            pos += 3u64
+            return true
+        }
+        if starts_with_bytes(bs, pos, "}~}") {
+            pos += 3u64
+            return true
+        }
+        if starts_with_bytes(bs, pos, "}}") {
+            pos += 2u64
+            return false
+        }
+        fail Error.new(.UnclosedTag, "expected `}}` to close tag")
+    }
+}
+
+/// Parse an identifier (either `symbol_char+` or `[...]`, unbracketing `[...]`).
+priv fn parse_identifier_at(src: str, bs: [u8], mut pos: u64) -> str fails { Error } {
+    let n: u64 = bs.len()
+    if pos >= n {
+        fail Error.new(.SyntaxError, "expected identifier")
+    }
+    if bs[pos] == '[' {
+        pos += 1u64
+        let start: u64 = pos
+        while pos < n && bs[pos] != ']' {
+            pos += 1u64
+        }
+        if pos >= n {
+            fail Error.new(.SyntaxError, "unclosed `[` in identifier")
+        }
+        let name: str = src[start..pos].clone()
+        pos += 1u64
+        return name
+    }
+    if is_symbol_char(bs[pos]) {
+        let start: u64 = pos
+        while pos < n && is_symbol_char(bs[pos]) {
+            pos += 1u64
+        }
+        return src[start..pos].clone()
+    }
+    fail Error.new(.SyntaxError, "expected identifier")
+}
+
+/// Parse a partial name (`partial_symbol_char+`, `'...'`, `"..."`, `[...]`, or `(subexpr)`).
+priv fn parse_partial_name_at(src: str, bs: [u8], mut pos: u64, depth: u64) -> Param fails { Error } {
+    skip_ws(bs, mut pos)
+    let n: u64 = bs.len()
+    if pos >= n {
+        fail Error.new(.SyntaxError, "expected partial name")
+    }
+    let c: u8 = bs[pos]
+    if c == '(' {
+        return parse_subexpression_at(src, bs, mut pos, depth + 1u64)?
+    }
+    if c == '\'' || c == '"' {
+        let s: str = parse_quoted_str_at(bs, mut pos, c)?
+        return .Name(move s)
+    }
+    if c == '[' {
+        pos += 1u64
+        let start: u64 = pos
+        while pos < n && bs[pos] != ']' {
+            pos += 1u64
+        }
+        if pos >= n {
+            fail Error.new(.SyntaxError, "unclosed `[` in partial name")
+        }
+        let s: str = src[start..pos].clone()
+        pos += 1u64
+        return .Name(move s)
+    }
+    if is_partial_symbol_char(c) {
+        let start: u64 = pos
+        while pos < n && is_partial_symbol_char(bs[pos]) {
+            pos += 1u64
+        }
+        return .Name(src[start..pos].clone())
+    }
+    fail Error.new(.SyntaxError, "invalid partial name")
+}
+
+/// Check if `bs[pos..]` starts a `key = ...` hash parameter; if so, return `.Some(key)` and advance `pos` past `=`.
+priv fn try_parse_hash_key(src: str, bs: [u8], mut pos: u64) -> Option<str> {
+    let n: u64 = bs.len()
+    let save: u64 = pos
+    if pos >= n { return .None }
+    let key: str = ""
+    if bs[pos] == '[' {
+        let p: u64 = pos + 1u64
+        let start: u64 = p
+        while p < n && bs[p] != ']' {
+            p += 1u64
+        }
+        if p >= n { return .None }
+        let key_end: u64 = p
+        p += 1u64
+        skip_ws(bs, mut p)
+        if p < n && bs[p] == '=' {
+            pos = p + 1u64
+            return .Some(src[start..key_end].clone())
+        }
+        return .None
+    }
+    if is_symbol_char(bs[pos]) {
+        let p: u64 = pos
+        while p < n && is_symbol_char(bs[p]) {
+            p += 1u64
+        }
+        let key_end: u64 = p
+        skip_ws(bs, mut p)
+        if p < n && bs[p] == '=' {
+            key = src[save..key_end].clone()
+            pos = p + 1u64
+            return .Some(move key)
+        }
+    }
+    .None
+}
+
+/// Check if `bs[pos..]` starts a block parameter clause `as |p1|` or `as |p1 p2|`.
+priv fn try_parse_block_param(src: str, bs: [u8], mut pos: u64) -> Option<BlockParam> fails { Error } {
+    let n: u64 = bs.len()
+    if !starts_with_bytes(bs, pos, "as") {
+        return .None
+    }
+    let p: u64 = pos + 2u64
+    if p < n && is_symbol_char(bs[p]) {
+        return .None
+    }
+    skip_ws(bs, mut p)
+    if p >= n || bs[p] != '|' {
+        return .None
+    }
+    p += 1u64
+    skip_ws(bs, mut p)
+    let p1: str = parse_identifier_at(src, bs, mut p)?
+    skip_ws(bs, mut p)
+    if p < n && bs[p] == '|' {
+        p += 1u64
+        pos = p
+        return .Some(.Single(move p1))
+    }
+    let p2: str = parse_identifier_at(src, bs, mut p)?
+    skip_ws(bs, mut p)
+    if p >= n || bs[p] != '|' {
+        fail Error.new(.SyntaxError, "expected closing `|` in block parameters")
+    }
+    p += 1u64
+    pos = p
+    .Some(.Pair { first: move p1, second: move p2 })
+}
+
+/// Parse a Handlebars literal value inside a parameter or JSON array/object literal.
+priv fn parse_hbs_literal_value(bs: [u8], mut pos: u64, depth: u64) -> Value fails { Error } {
+    if depth > MAX_PARSE_DEPTH {
+        fail Error.new(.SyntaxError, "maximum nesting depth exceeded in literal")
+    }
+    skip_ws(bs, mut pos)
+    let n: u64 = bs.len()
+    if pos >= n {
+        fail Error.new(.InvalidParam, "unexpected end of literal")
+    }
+    let c: u8 = bs[pos]
+    if c == '"' || c == '\'' {
+        let s: str = parse_quoted_str_at(bs, mut pos, c)?
+        return .String(move s)
+    }
+    if c == '[' {
+        pos += 1u64
+        skip_ws(bs, mut pos)
+        let items: Vec<Value> = []
+        if pos < n && bs[pos] == ']' {
+            pos += 1u64
+            return .Array(move items)
+        }
+        loop {
+            let elem = parse_hbs_literal_value(bs, mut pos, depth + 1u64)?
+            items.push(move elem)
+            skip_ws(bs, mut pos)
+            if pos >= n {
+                fail Error.new(.InvalidParam, "unterminated array literal")
+            }
+            if bs[pos] == ',' {
+                pos += 1u64
+                continue
+            } else if bs[pos] == ']' {
+                pos += 1u64
+                return Value.Array(move items)
+            } else {
+                fail Error.new(.InvalidParam, "expected `,` or `]` in array literal")
+            }
+        }
+    }
+    if c == '{' {
+        pos += 1u64
+        skip_ws(bs, mut pos)
+        let builder = Value.object()
+        if pos < n && bs[pos] == '}' {
+            pos += 1u64
+            return builder.build()
+        }
+        loop {
+            skip_ws(bs, mut pos)
+            if pos >= n || (bs[pos] != '"' && bs[pos] != '\'') {
+                fail Error.new(.InvalidParam, "expected string key in object literal")
+            }
+            let q: u8 = bs[pos]
+            let key: str = parse_quoted_str_at(bs, mut pos, q)?
+            skip_ws(bs, mut pos)
+            if pos >= n || bs[pos] != ':' {
+                fail Error.new(.InvalidParam, "expected `:` in object literal")
+            }
+            pos += 1u64
+            let val = parse_hbs_literal_value(bs, mut pos, depth + 1u64)?
+            builder.set(key, move val)
+            skip_ws(bs, mut pos)
+            if pos >= n {
+                fail Error.new(.InvalidParam, "unterminated object literal")
+            }
+            if bs[pos] == ',' {
+                pos += 1u64
+                continue
+            } else if bs[pos] == '}' {
+                pos += 1u64
+                return builder.build()
+            } else {
+                fail Error.new(.InvalidParam, "expected `,` or `}` in object literal")
+            }
+        }
+    }
+    if starts_with_bytes(bs, pos, "true") && (pos + 4u64 >= n || !is_symbol_char(bs[pos + 4u64])) {
+        pos += 4u64
+        return .Bool(true)
+    }
+    if starts_with_bytes(bs, pos, "false") && (pos + 5u64 >= n || !is_symbol_char(bs[pos + 5u64])) {
+        pos += 5u64
+        return .Bool(false)
+    }
+    if starts_with_bytes(bs, pos, "null") && (pos + 4u64 >= n || !is_symbol_char(bs[pos + 4u64])) {
+        pos += 4u64
+        return .Null
+    }
+    if starts_with_bytes(bs, pos, "undefined") && (pos + 9u64 >= n || !is_symbol_char(bs[pos + 9u64])) {
+        pos += 9u64
+        return .Null
+    }
+    if c == '-' || (c >= '0' && c <= '9') {
+        return parse_json_number_at(bs, mut pos)?
+    }
+    fail Error.new(.InvalidParam, "invalid literal value")
+}
+
+/// True if `bs[pos..]` is a number literal (digit or `-` followed by digit) not continuing as an identifier.
+priv fn looks_like_number_literal(bs: [u8], pos: u64) -> bool {
+    let n: u64 = bs.len()
+    if pos >= n { return false }
+    let p: u64 = pos
+    if bs[p] == '-' {
+        p += 1u64
+        if p >= n || bs[p] < '0' || bs[p] > '9' {
+            return false
+        }
+    } else if bs[p] < '0' || bs[p] > '9' {
+        return false
+    }
+    while p < n && bs[p] >= '0' && bs[p] <= '9' { p += 1u64 }
+    if p < n && bs[p] == '.' && p + 1u64 < n && bs[p + 1u64] >= '0' && bs[p + 1u64] <= '9' {
+        p += 1u64
+        while p < n && bs[p] >= '0' && bs[p] <= '9' { p += 1u64 }
+    }
+    if p < n && (bs[p] == 'e' || bs[p] == 'E') {
+        let ep: u64 = p + 1u64
+        if ep < n && (bs[ep] == '+' || bs[ep] == '-') { ep += 1u64 }
+        if ep < n && bs[ep] >= '0' && bs[ep] <= '9' {
+            p = ep
+            while p < n && bs[p] >= '0' && bs[p] <= '9' { p += 1u64 }
+        }
+    }
+    p >= n || (!is_symbol_char(bs[p]) && bs[p] != '/')
+}
+
+/// Check if `bs[pos..]` is a bracketed JSON array literal vs a bracketed path segment `[foo bar]`.
+priv fn looks_like_array_literal(bs: [u8], pos: u64) -> bool {
+    let n: u64 = bs.len()
+    if pos >= n || bs[pos] != '[' { return false }
+    let p: u64 = pos + 1u64
+    skip_ws(bs, mut p)
+    if p >= n { return false }
+    let c: u8 = bs[p]
+    // Empty `[]`, or starts with string/number/nested array/object/true/false/null
+    if c == ']' || c == '"' || c == '\'' || c == '[' || c == '{' {
+        return true
+    }
+    if c == '-' || (c >= '0' && c <= '9') {
+        // Check if closing `]` is immediately after valid literal list (e.g. `[5]`, `[1, 2]`)
+        let test_pos: u64 = pos
+        let r: Result<Value, Error> = try { parse_hbs_literal_value(bs, mut test_pos, 0u64)? }
+        if r is .Ok(_) {
+            // If followed by `.` or `/`, it is a bracketed path segment like `[0].name`, not an array literal
+            if test_pos < n && (bs[test_pos] == '.' || bs[test_pos] == '/') {
+                return false
+            }
+            return true
+        }
+        return false
+    }
+    if starts_with_bytes(bs, p, "true") || starts_with_bytes(bs, p, "false") || starts_with_bytes(bs, p, "null") {
+        let test_pos: u64 = pos
+        let r: Result<Value, Error> = try { parse_hbs_literal_value(bs, mut test_pos, 0u64)? }
+        if r is .Ok(_) {
+            if test_pos < n && (bs[test_pos] == '.' || bs[test_pos] == '/') {
+                return false
+            }
+            return true
+        }
+    }
+    false
+}
+
+/// Parse a helper parameter (literal, subexpression, or JSON path).
+priv fn parse_param_at(src: str, bs: [u8], mut pos: u64, depth: u64) -> Param fails { Error } {
+    if depth > MAX_PARSE_DEPTH {
+        fail Error.new(.SyntaxError, "maximum expression nesting depth exceeded")
+    }
+    skip_ws(bs, mut pos)
+    let n: u64 = bs.len()
+    if pos >= n {
+        fail Error.new(.InvalidParam, "expected parameter")
+    }
+    let c: u8 = bs[pos]
+    if c == '(' {
+        return parse_subexpression_at(src, bs, mut pos, depth + 1u64)?
+    }
+    if c == '"' || c == '\'' {
+        let s: str = parse_quoted_str_at(bs, mut pos, c)?
+        return .Literal(.String(move s))
+    }
+    if c == '{' {
+        let obj: Value = parse_hbs_literal_value(bs, mut pos, depth + 1u64)?
+        return .Literal(move obj)
+    }
+    if c == '[' && looks_like_array_literal(bs, pos) {
+        let arr: Value = parse_hbs_literal_value(bs, mut pos, depth + 1u64)?
+        return .Literal(move arr)
+    }
+    if looks_like_number_literal(bs, pos) {
+        let num: Value = parse_json_number_at(bs, mut pos)?
+        return .Literal(move num)
+    }
+    // Keyword literals: true / false / null / undefined (only if not followed by symbol_char, `.`, or `/`)
+    if starts_with_bytes(bs, pos, "true") {
+        let e: u64 = pos + 4u64
+        if e >= n || (!is_symbol_char(bs[e]) && bs[e] != '.' && bs[e] != '/') {
+            pos = e
+            return .Literal(.Bool(true))
+        }
+    }
+    if starts_with_bytes(bs, pos, "false") {
+        let e: u64 = pos + 5u64
+        if e >= n || (!is_symbol_char(bs[e]) && bs[e] != '.' && bs[e] != '/') {
+            pos = e
+            return .Literal(.Bool(false))
+        }
+    }
+    if starts_with_bytes(bs, pos, "null") {
+        let e: u64 = pos + 4u64
+        if e >= n || (!is_symbol_char(bs[e]) && bs[e] != '.' && bs[e] != '/') {
+            pos = e
+            return .Literal(.Null)
+        }
+    }
+    if starts_with_bytes(bs, pos, "undefined") {
+        let e: u64 = pos + 9u64
+        if e >= n || (!is_symbol_char(bs[e]) && bs[e] != '.' && bs[e] != '/') {
+            pos = e
+            return .Literal(.Null)
+        }
+    }
+    let path: Path = parse_path_at(src, bs, mut pos)?
+    .Path(move path)
+}
+
+/// Parse a subexpression `(helper arg1 key=val ...)`.
+priv fn parse_subexpression_at(src: str, bs: [u8], mut pos: u64, depth: u64) -> Param fails { Error } {
+    if depth > MAX_PARSE_DEPTH {
+        fail Error.new(.SyntaxError, "maximum subexpression nesting depth exceeded")
+    }
+    let n: u64 = bs.len()
+    if pos >= n || bs[pos] != '(' {
+        fail Error.new(.SyntaxError, "expected `(` to start subexpression")
+    }
+    pos += 1u64
+    skip_ws(bs, mut pos)
+    if pos >= n {
+        fail Error.new(.UnclosedTag, "unclosed subexpression `(`")
+    }
+    let name: Param = if bs[pos] == '(' {
+        parse_subexpression_at(src, bs, mut pos, depth + 1u64)?
+    } else {
+        let p: Path = parse_path_at(src, bs, mut pos)?
+        .Path(move p)
+    }
+    let params: Vec<Param> = []
+    let hash: Vec<HashParam> = []
+    loop {
+        skip_ws(bs, mut pos)
+        if pos >= n {
+            fail Error.new(.UnclosedTag, "unclosed subexpression `(`")
+        }
+        if bs[pos] == ')' {
+            pos += 1u64
+            break
+        }
+        match try_parse_hash_key(src, bs, mut pos) {
+            .Some(k) => {
+                let v: Param = parse_param_at(src, bs, mut pos, depth + 1u64)?
+                hash.push(HashParam { key: move k, value: move v })
+            },
+            .None => {
+                let p: Param = parse_param_at(src, bs, mut pos, depth + 1u64)?
+                params.push(move p)
+            },
+        }
+    }
+    .Subexpression(Box.new(Subexpression { name: move name, params: move params, hash: move hash }))
+}
+
+/// Parse the expression name of `{{...}}` / `{{{...}}}` / `{{& ...}}`.
+/// Supports subexpressions `( ... )`, quoted literal field references `"foo bar"` / `'foo bar'`, and paths.
+priv fn parse_expr_name_at(src: str, bs: [u8], mut pos: u64, depth: u64) -> Param fails { Error } {
+    skip_ws(bs, mut pos)
+    let n: u64 = bs.len()
+    if pos >= n {
+        fail Error.new(.SyntaxError, "empty expression")
+    }
+    let c: u8 = bs[pos]
+    if c == '(' {
+        return parse_subexpression_at(src, bs, mut pos, depth + 1u64)?
+    }
+    if c == '"' || c == '\'' {
+        let s: str = parse_quoted_str_at(bs, mut pos, c)?
+        let raw_s: str = s.clone()
+        let segs: Vec<PathSeg> = [.Named(move s)]
+        return .Path(.Relative { segs: move segs, raw: move raw_s, has_explicit_this: false })
+    }
+    let path: Path = parse_path_at(src, bs, mut pos)?
+    .Path(move path)
+}
+
+/// Parse arguments (positional params, `key=val` hashes, and optional `as |p1 p2|` block params)
+/// up to the tag's closing delimiter.
+priv fn parse_args_until_end(
+    src: str,
+    bs: [u8],
+    mut pos: u64,
+    triple_mode: u8,
+    allow_block_param: bool,
+) -> (Vec<Param>, Vec<HashParam>, Option<BlockParam>, bool) fails { Error } {
+    let params: Vec<Param> = []
+    let hash: Vec<HashParam> = []
+    let block_param: Option<BlockParam> = .None
+    loop {
+        skip_ws(bs, mut pos)
+        if is_at_tag_end(bs, pos, triple_mode) {
+            break
+        }
+        if allow_block_param && block_param is .None {
+            match try_parse_block_param(src, bs, mut pos)? {
+                .Some(bp) => {
+                    block_param = .Some(move bp)
+                    continue
+                },
+                .None => {},
+            }
+        }
+        match try_parse_hash_key(src, bs, mut pos) {
+            .Some(k) => {
+                let v: Param = parse_param_at(src, bs, mut pos, 0u64)?
+                hash.push(HashParam { key: move k, value: move v })
+            },
+            .None => {
+                let p: Param = parse_param_at(src, bs, mut pos, 0u64)?
+                params.push(move p)
+            },
+        }
+    }
+    let omit_pro_ws: bool = consume_tag_end(bs, mut pos, triple_mode)?
+    (move params, move hash, move block_param, omit_pro_ws)
+}
+
+// ============================================================================
+// Main Template Compiler
+// ============================================================================
+
+/// Compile a Handlebars/Mustache template string into a reusable `TemplateAst`.
+pub fn compile_template(source: str, name: Option<str>, options: CompileOptions) -> TemplateAst fails { Error } {
+    let bs: [u8] = source
+    let n: u64 = bs.len()
+    let pos: u64 = 0u64
+    let li: LineIndex = LineIndex {}
+
+    let tpl_stack: Vec<TemplateAst> = [TemplateAst.new(name)]
+    let block_stack: Vec<OpenBlock> = []
+    let omit_pro_ws: bool = false
+    let trim_line_required: bool = false
+
+    while pos < n {
+        // 1. Scan raw text until an unescaped mustache tag (`{{` or `{~{`) or EOF
+        let raw_start: u64 = pos
+        let raw_line_start: u64 = pos
+        let raw_buf: Option<std.text.Builder> = .None
+        let seg_start: u64 = pos
+        let found_tag: bool = false
+
+        while pos < n {
+            let b: u8 = bs[pos]
+            if b == '\\' {
+                // Count consecutive backslashes
+                let k: u64 = 0u64
+                while pos + k < n && bs[pos + k] == '\\' {
+                    k += 1u64
+                }
+                let next_is_open: bool = starts_with_bytes(bs, pos + k, "{{")
+                    || starts_with_bytes(bs, pos + k, "{~{")
+                if next_is_open {
+                    let rb: std.text.Builder = match move raw_buf {
+                        .Some(existing) => move existing,
+                        .None => std.text.Builder.with_capacity(64u64),
+                    }
+                    if seg_start < pos {
+                        rb.push_str(source[seg_start..pos])
+                    }
+                    if k == 1u64 {
+                        // Single backslash escapes the opening braces: emit literal braces and keep scanning raw text
+                        if starts_with_bytes(bs, pos + 1u64, "{{{{") {
+                            rb.push_str("{{{{")
+                            pos += 5u64
+                        } else if starts_with_bytes(bs, pos + 1u64, "{~{") {
+                            rb.push_str("{~{")
+                            pos += 4u64
+                        } else {
+                            rb.push_str("{{")
+                            pos += 3u64
+                        }
+                        seg_start = pos
+                        raw_buf = .Some(move rb)
+                        continue
+                    } else {
+                        // Two or more backslashes before `{{`: emit (k - 1) backslashes, then parse `{{` as a real tag!
+                        let emit_bs: u64 = k - 1u64
+                        let bi: u64 = 0u64
+                        while bi < emit_bs {
+                            rb.push_byte('\\')
+                            bi += 1u64
+                        }
+                        pos += k
+                        seg_start = pos
+                        raw_buf = .Some(move rb)
+                        found_tag = true
+                        break
+                    }
+                } else {
+                    pos += k
+                    continue
+                }
+            }
+            if b == '{' && (starts_with_bytes(bs, pos, "{{") || starts_with_bytes(bs, pos, "{~{")) {
+                found_tag = true
+                break
+            }
+            pos += 1u64
+        }
+
+        // Emit collected raw text (if any bytes were scanned)
+        if pos > raw_start || raw_buf is .Some(_) {
+            li.advance_to(bs, raw_line_start)
+            let raw_text: str = match move raw_buf {
+                .Some(rb) => {
+                    if seg_start < pos {
+                        rb.push_str(source[seg_start..pos])
+                    }
+                    rb.finish()
+                },
+                .None => source[raw_start..pos].clone(),
+            }
+            let final_text: str = apply_raw_trims(raw_text, omit_pro_ws, trim_line_required)
+            omit_pro_ws = false
+            trim_line_required = false
+            if !final_text.is_empty() {
+                let top: u64 = tpl_stack.len() - 1u64
+                template_push_el(mut tpl_stack[top], .RawString(move final_text), li.line, li.col)
+            }
+        }
+
+        if !found_tag || pos >= n {
+            break
+        }
+
+        // 2. Parse mustache tag starting at `pos`
+        let tag_start: u64 = pos
+        li.advance_to(bs, tag_start)
+        let tag_line: u32 = li.line
+        let tag_col: u32 = li.col
+
+        // 2a. Raw block `{{{{...}}}}`
+        if starts_with_bytes(bs, pos, "{{{{") {
+            pos += 4u64
+            let omit_pre: bool = false
+            if pos < n && bs[pos] == '~' {
+                omit_pre = true
+                pos += 1u64
+            }
+            skip_ws(bs, mut pos)
+            if pos < n && bs[pos] == '/' {
+                fail Error.at(.MismatchingClosedHelper, "unexpected raw block closing tag", name, tag_line, tag_col)
+            }
+            let rname: str = parse_identifier_at(source, bs, mut pos) catch {
+                e => fail e.with_location(name, tag_line, tag_col),
+            }
+            let (rparams, rhash, rbp, r_omit_pro) = parse_args_until_end(source, bs, mut pos, 3u8, true) catch {
+                e => fail e.with_location(name, tag_line, tag_col),
+            }
+            let open_end: u64 = pos
+
+            if omit_pre {
+                trim_prev_raw_all_ws(mut tpl_stack)
+            }
+            let start_standalone: bool = process_standalone(mut tpl_stack, bs, tag_start, open_end, true, options.is_partial)
+            let indent_before: bool = start_standalone && !omit_pre
+
+            // Scan raw block content until unescaped `{{{{`
+            let body_buf = std.text.Builder.with_capacity(64u64)
+            let body_seg: u64 = pos
+            let body_line_pos: u64 = pos
+            let found_close: bool = false
+            while pos < n {
+                if bs[pos] == '\\' {
+                    let k: u64 = 0u64
+                    while pos + k < n && bs[pos + k] == '\\' { k += 1u64 }
+                    if starts_with_bytes(bs, pos + k, "{{{{") {
+                        if body_seg < pos { body_buf.push_str(source[body_seg..pos]) }
+                        if k == 1u64 {
+                            body_buf.push_str("{{{{")
+                            pos += 5u64
+                            body_seg = pos
+                            continue
+                        } else {
+                            let bi: u64 = 0u64
+                            while bi < k - 1u64 { body_buf.push_byte('\\'); bi += 1u64 }
+                            pos += k
+                            body_seg = pos
+                            found_close = true
+                            break
+                        }
+                    } else {
+                        pos += k
+                        continue
+                    }
+                }
+                if starts_with_bytes(bs, pos, "{{{{") {
+                    if body_seg < pos { body_buf.push_str(source[body_seg..pos]) }
+                    found_close = true
+                    break
+                }
+                pos += 1u64
+            }
+            if !found_close {
+                fail Error.at(.UnclosedTag, "unclosed raw block `{{{{${rname}}}}}`", name, tag_line, tag_col)
+            }
+            let close_start: u64 = pos
+            li.advance_to(bs, close_start)
+            let close_line: u32 = li.line
+            let close_col: u32 = li.col
+
+            pos += 4u64
+            let close_omit_pre: bool = false
+            if pos < n && bs[pos] == '~' {
+                close_omit_pre = true
+                pos += 1u64
+            }
+            skip_ws(bs, mut pos)
+            if pos >= n || bs[pos] != '/' {
+                fail Error.at(.SyntaxError, "expected closing raw block `{{{{/${rname}}}}}`", name, close_line, close_col)
+            }
+            pos += 1u64
+            skip_ws(bs, mut pos)
+            let close_name: str = if is_at_tag_end(bs, pos, 3u8) {
+                ""
+            } else {
+                parse_identifier_at(source, bs, mut pos) catch {
+                    e => fail e.with_location(name, close_line, close_col),
+                }
+            }
+            let close_omit_pro: bool = consume_tag_end(bs, mut pos, 3u8) catch {
+                e => fail e.with_location(name, close_line, close_col),
+            }
+            let close_end: u64 = pos
+            if close_name != rname {
+                fail Error.at(
+                    .MismatchingClosedHelper,
+                    "expected `{{{{/${rname}}}}}`, found `{{{{/${close_name}}}}}`",
+                    name,
+                    close_line,
+                    close_col,
+                )
+            }
+
+            let raw_body: str = apply_raw_trims(body_buf.finish(), r_omit_pro, start_standalone)
+            let final_body: str = if close_omit_pre { trim_end_all_ws(raw_body) } else { raw_body }
+
+            let body_tpl: TemplateAst = TemplateAst.new(.None)
+            li.advance_to(bs, body_line_pos)
+            template_push_el(mut body_tpl, .RawString(move final_body), tag_line, tag_col)
+            let inner_stack: Vec<TemplateAst> = [move body_tpl]
+            trim_line_required = process_standalone(mut inner_stack, bs, close_start, close_end, true, options.is_partial)
+            omit_pro_ws = close_omit_pro
+            let final_body_tpl: TemplateAst = inner_stack.pop() catch { std.NotFound { .. } => TemplateAst.new(.None) }
+
+            let node = HelperCallNode {
+                name: .Name(move rname),
+                params: move rparams,
+                hash: move rhash,
+                block_param: move rbp,
+                template: .Some(move final_body_tpl),
+                inverse: .None,
+                is_block: true,
+                is_inverted_section: false,
+                indent_before_write: indent_before,
+            }
+            let top: u64 = tpl_stack.len() - 1u64
+            template_push_el(mut tpl_stack[top], .HelperBlock(Box.new(move node)), tag_line, tag_col)
+            continue
+        }
+
+        // 2b. Determine opening delimiter and `omit_pre_ws`
+        let omit_pre: bool = false
+        let triple_mode: u8 = 0u8
+        if starts_with_bytes(bs, pos, "{~{") {
+            omit_pre = true
+            pos += 3u64
+        } else if starts_with_bytes(bs, pos, "{{{") {
+            triple_mode = 1u8
+            pos += 3u64
+            if pos < n && bs[pos] == '~' {
+                omit_pre = true
+                pos += 1u64
+            }
+        } else {
+            // `{{`
+            pos += 2u64
+            if pos < n && bs[pos] == '~' {
+                omit_pre = true
+                pos += 1u64
+            }
+        }
+
+        // 2c. Comments: `{{! ... }}`, `{{~! ... ~}}`, `{{!-- ... --}}`, `{{~!-- ... --~}}`
+        if triple_mode == 0u8 && pos < n && bs[pos] == '!' {
+            pos += 1u64
+            let is_long: bool = starts_with_bytes(bs, pos, "--")
+            if is_long {
+                pos += 2u64
+                let cstart: u64 = pos
+                let closed: bool = false
+                let c_omit_pro: bool = false
+                let cend: u64 = pos
+                while pos < n {
+                    if starts_with_bytes(bs, pos, "--~}}") {
+                        cend = pos
+                        pos += 5u64
+                        c_omit_pro = true
+                        closed = true
+                        break
+                    }
+                    if starts_with_bytes(bs, pos, "--}~}") {
+                        cend = pos
+                        pos += 5u64
+                        c_omit_pro = true
+                        closed = true
+                        break
+                    }
+                    if starts_with_bytes(bs, pos, "--}}") {
+                        cend = pos
+                        pos += 4u64
+                        closed = true
+                        break
+                    }
+                    pos += 1u64
+                }
+                if !closed {
+                    fail Error.at(.UnclosedTag, "unclosed block comment `{{!--`", name, tag_line, tag_col)
+                }
+                if omit_pre { trim_prev_raw_all_ws(mut tpl_stack) }
+                omit_pro_ws = c_omit_pro
+                trim_line_required = process_standalone(mut tpl_stack, bs, tag_start, pos, true, options.is_partial)
+                let top: u64 = tpl_stack.len() - 1u64
+                template_push_el(mut tpl_stack[top], .Comment(source[cstart..cend].clone()), tag_line, tag_col)
+                continue
+            } else {
+                let cstart: u64 = pos
+                let closed: bool = false
+                let c_omit_pro: bool = false
+                let cend: u64 = pos
+                while pos < n {
+                    if starts_with_bytes(bs, pos, "~}}") || starts_with_bytes(bs, pos, "}~}") {
+                        cend = pos
+                        pos += 3u64
+                        c_omit_pro = true
+                        closed = true
+                        break
+                    }
+                    if starts_with_bytes(bs, pos, "}}") {
+                        cend = pos
+                        pos += 2u64
+                        closed = true
+                        break
+                    }
+                    pos += 1u64
+                }
+                if !closed {
+                    fail Error.at(.UnclosedTag, "unclosed comment `{{!`", name, tag_line, tag_col)
+                }
+                if omit_pre { trim_prev_raw_all_ws(mut tpl_stack) }
+                omit_pro_ws = c_omit_pro
+                trim_line_required = process_standalone(mut tpl_stack, bs, tag_start, pos, true, options.is_partial)
+                let top: u64 = tpl_stack.len() - 1u64
+                template_push_el(mut tpl_stack[top], .Comment(source[cstart..cend].clone()), tag_line, tag_col)
+                continue
+            }
+        }
+
+        skip_ws(bs, mut pos)
+
+        // 2d. Modern unescaped `{{~{ expr }~}}` or `{{~ { expr } ~}}`
+        if triple_mode == 0u8 && pos < n && bs[pos] == '{' {
+            triple_mode = 2u8
+            pos += 1u64
+            skip_ws(bs, mut pos)
+        }
+
+        // 2e. Triple-mustache unescaped expression
+        if triple_mode == 1u8 || triple_mode == 2u8 {
+            let ename: Param = parse_expr_name_at(source, bs, mut pos, 0u64) catch {
+                e => fail e.with_location(name, tag_line, tag_col),
+            }
+            let (eparams, ehash, _, e_omit_pro) = parse_args_until_end(source, bs, mut pos, triple_mode, false) catch {
+                e => fail e.with_location(name, tag_line, tag_col),
+            }
+            if omit_pre { trim_prev_raw_all_ws(mut tpl_stack) }
+            omit_pro_ws = e_omit_pro
+            trim_line_required = false
+            let node = HelperCallNode {
+                name: move ename,
+                params: move eparams,
+                hash: move ehash,
+                block_param: .None,
+                template: .None,
+                inverse: .None,
+                is_block: false,
+                is_inverted_section: false,
+                indent_before_write: false,
+            }
+            let top: u64 = tpl_stack.len() - 1u64
+            template_push_el(mut tpl_stack[top], .HtmlExpression(Box.new(move node)), tag_line, tag_col)
+            continue
+        }
+
+        // 2f. Unescaped ampersand expression `{{& expr }}`
+        if pos < n && bs[pos] == '&' {
+            pos += 1u64
+            let ename: Param = parse_expr_name_at(source, bs, mut pos, 0u64) catch {
+                e => fail e.with_location(name, tag_line, tag_col),
+            }
+            let (eparams, ehash, _, e_omit_pro) = parse_args_until_end(source, bs, mut pos, 0u8, false) catch {
+                e => fail e.with_location(name, tag_line, tag_col),
+            }
+            if omit_pre { trim_prev_raw_all_ws(mut tpl_stack) }
+            omit_pro_ws = e_omit_pro
+            trim_line_required = false
+            let node = HelperCallNode {
+                name: move ename,
+                params: move eparams,
+                hash: move ehash,
+                block_param: .None,
+                template: .None,
+                inverse: .None,
+                is_block: false,
+                is_inverted_section: false,
+                indent_before_write: false,
+            }
+            let top: u64 = tpl_stack.len() - 1u64
+            template_push_el(mut tpl_stack[top], .HtmlExpression(Box.new(move node)), tag_line, tag_col)
+            continue
+        }
+
+        // 2g. Block openings: `{{#helper}}`, `{{#*decorator}}`, `{{#>partial}}`
+        if pos < n && bs[pos] == '#' {
+            pos += 1u64
+            skip_ws(bs, mut pos)
+            if pos < n && bs[pos] == '*' {
+                // Decorator block start: `{{#*inline "name"}}`
+                pos += 1u64
+                skip_ws(bs, mut pos)
+                let dname: str = parse_identifier_at(source, bs, mut pos) catch {
+                    e => fail e.with_location(name, tag_line, tag_col),
+                }
+                let (dparams, dhash, _, d_omit_pro) = parse_args_until_end(source, bs, mut pos, 0u8, false) catch {
+                    e => fail e.with_location(name, tag_line, tag_col),
+                }
+                if omit_pre { trim_prev_raw_all_ws(mut tpl_stack) }
+                omit_pro_ws = d_omit_pro
+                trim_line_required = process_standalone(mut tpl_stack, bs, tag_start, pos, true, options.is_partial)
+                let indent_before: bool = trim_line_required && !omit_pre
+                let dnode = DecoratorNode {
+                    name: .Name(move dname),
+                    params: move dparams,
+                    hash: move dhash,
+                    template: .None,
+                    indent: .None,
+                    indent_before_write: indent_before,
+                }
+                block_stack.push(.Decorator { node: move dnode, open_line: tag_line, open_col: tag_col })
+                tpl_stack.push(TemplateAst.new(.None))
+                continue
+            } else if pos < n && bs[pos] == '>' {
+                // Partial block start: `{{#> layout arg k=v}}`
+                pos += 1u64
+                let pname: Param = parse_partial_name_at(source, bs, mut pos, 0u64) catch {
+                    e => fail e.with_location(name, tag_line, tag_col),
+                }
+                let (pparams, phash, _, p_omit_pro) = parse_args_until_end(source, bs, mut pos, 0u8, false) catch {
+                    e => fail e.with_location(name, tag_line, tag_col),
+                }
+                if omit_pre { trim_prev_raw_all_ws(mut tpl_stack) }
+                omit_pro_ws = p_omit_pro
+                trim_line_required = process_standalone(mut tpl_stack, bs, tag_start, pos, true, options.is_partial)
+                let indent_before: bool = trim_line_required && !omit_pre
+                let pnode = DecoratorNode {
+                    name: move pname,
+                    params: move pparams,
+                    hash: move phash,
+                    template: .None,
+                    indent: .None,
+                    indent_before_write: indent_before,
+                }
+                block_stack.push(.Partial { node: move pnode, open_line: tag_line, open_col: tag_col })
+                tpl_stack.push(TemplateAst.new(.None))
+                continue
+            } else {
+                // Helper or Mustache section block start: `{{#if ...}}`, `{{#each ... as |v k|}}`, `{{#section}}`
+                let hname: Param = parse_expr_name_at(source, bs, mut pos, 0u64) catch {
+                    e => fail e.with_location(name, tag_line, tag_col),
+                }
+                let (hparams, hhash, hbp, h_omit_pro) = parse_args_until_end(source, bs, mut pos, 0u8, true) catch {
+                    e => fail e.with_location(name, tag_line, tag_col),
+                }
+                if omit_pre { trim_prev_raw_all_ws(mut tpl_stack) }
+                omit_pro_ws = h_omit_pro
+                trim_line_required = process_standalone(mut tpl_stack, bs, tag_start, pos, true, options.is_partial)
+                let indent_before: bool = trim_line_required && !omit_pre
+                let hnode = HelperCallNode {
+                    name: move hname,
+                    params: move hparams,
+                    hash: move hhash,
+                    block_param: move hbp,
+                    template: .None,
+                    inverse: .None,
+                    is_block: true,
+                    is_inverted_section: false,
+                    indent_before_write: indent_before,
+                }
+                block_stack.push(.Helper {
+                    heads: [move hnode],
+                    has_final_else: false,
+                    open_line: tag_line,
+                    open_col: tag_col,
+                })
+                tpl_stack.push(TemplateAst.new(.None))
+                continue
+            }
+        }
+
+        // 2h. Decorator expression `{{*decorator ...}}`
+        if pos < n && bs[pos] == '*' {
+            pos += 1u64
+            skip_ws(bs, mut pos)
+            let dname: str = parse_identifier_at(source, bs, mut pos) catch {
+                e => fail e.with_location(name, tag_line, tag_col),
+            }
+            let (dparams, dhash, _, d_omit_pro) = parse_args_until_end(source, bs, mut pos, 0u8, false) catch {
+                e => fail e.with_location(name, tag_line, tag_col),
+            }
+            if omit_pre { trim_prev_raw_all_ws(mut tpl_stack) }
+            omit_pro_ws = d_omit_pro
+            trim_line_required = process_standalone(mut tpl_stack, bs, tag_start, pos, true, options.is_partial)
+            let indent_before: bool = trim_line_required && !omit_pre
+            let dnode = DecoratorNode {
+                name: .Name(move dname),
+                params: move dparams,
+                hash: move dhash,
+                template: .None,
+                indent: .None,
+                indent_before_write: indent_before,
+            }
+            let top: u64 = tpl_stack.len() - 1u64
+            template_push_el(mut tpl_stack[top], .DecoratorExpression(Box.new(move dnode)), tag_line, tag_col)
+            continue
+        }
+
+        // 2i. Partial expression `{{> partial ctx k=v}}`
+        if pos < n && bs[pos] == '>' {
+            pos += 1u64
+            let pname: Param = parse_partial_name_at(source, bs, mut pos, 0u64) catch {
+                e => fail e.with_location(name, tag_line, tag_col),
+            }
+            let (pparams, phash, _, p_omit_pro) = parse_args_until_end(source, bs, mut pos, 0u8, false) catch {
+                e => fail e.with_location(name, tag_line, tag_col),
+            }
+            if omit_pre { trim_prev_raw_all_ws(mut tpl_stack) }
+            omit_pro_ws = p_omit_pro
+            let trim_prev: bool = !options.prevent_indent
+            trim_line_required = process_standalone(mut tpl_stack, bs, tag_start, pos, trim_prev, options.is_partial)
+            let indent: Option<str> = if trim_line_required && !options.prevent_indent && !omit_pre {
+                find_trailing_hspace(source, tag_start)
+            } else {
+                .None
+            }
+            let indent_before: bool = trim_line_required && !omit_pre
+            let pnode = DecoratorNode {
+                name: move pname,
+                params: move pparams,
+                hash: move phash,
+                template: .None,
+                indent: move indent,
+                indent_before_write: indent_before,
+            }
+            let top: u64 = tpl_stack.len() - 1u64
+            template_push_el(mut tpl_stack[top], .PartialExpression(Box.new(move pnode)), tag_line, tag_col)
+            continue
+        }
+
+        // 2j. Block closing tag `{{/name}}` or `{{/}}`
+        if pos < n && bs[pos] == '/' {
+            pos += 1u64
+            skip_ws(bs, mut pos)
+            if block_stack.is_empty() {
+                fail Error.at(.MismatchingClosedHelper, "closing tag with no open block", name, tag_line, tag_col)
+            }
+            let open_blk: OpenBlock = block_stack.pop() catch {
+                _ => fail Error.at(.MismatchingClosedHelper, "closing tag with no open block", name, tag_line, tag_col),
+            }
+            match move open_blk {
+                .Helper { heads, has_final_else, open_line, open_col } => {
+                    let close_name: str = if is_at_tag_end(bs, pos, 0u8) {
+                        ""
+                    } else {
+                        let cp: Path = parse_path_at(source, bs, mut pos) catch {
+                            e => fail e.with_location(name, tag_line, tag_col),
+                        }
+                        cp.as_name().to_owned()
+                    }
+                    let close_omit_pro: bool = consume_tag_end(bs, mut pos, 0u8) catch {
+                        e => fail e.with_location(name, tag_line, tag_col),
+                    }
+                    if omit_pre { trim_prev_raw_all_ws(mut tpl_stack) }
+                    omit_pro_ws = close_omit_pro
+                    trim_line_required = process_standalone(mut tpl_stack, bs, tag_start, pos, true, options.is_partial)
+
+                    let expected: str = match heads[0u64].name.as_name() {
+                        .Some(en) => en.to_owned(),
+                        .None => "",
+                    }
+                    if close_name != expected {
+                        fail Error.at(
+                            .MismatchingClosedHelper,
+                            "expected `{{/${expected}}}`, found `{{/${close_name}}}`",
+                            name,
+                            tag_line,
+                            tag_col,
+                        )
+                    }
+                    let cur_tpl: TemplateAst = tpl_stack.pop() catch { std.NotFound { .. } => TemplateAst.new(.None) }
+                    let hlen: u64 = heads.len()
+                    if has_final_else {
+                        heads[hlen - 1u64].inverse = .Some(move cur_tpl)
+                    } else {
+                        heads[hlen - 1u64].template = .Some(move cur_tpl)
+                    }
+                    // Fold else-if chains right to left so heads[0] has nested HelperBlock inside `.inverse`
+                    while heads.len() > 1u64 {
+                        let tail_node: HelperCallNode = heads.pop() catch { std.NotFound { .. } => break }
+                        let wrap = TemplateAst.new(.None)
+                        template_push_el(mut wrap, .HelperBlock(Box.new(move tail_node)), open_line, open_col)
+                        let prev_idx: u64 = heads.len() - 1u64
+                        heads[prev_idx].inverse = .Some(move wrap)
+                    }
+                    let root_node: HelperCallNode = heads.pop() catch {
+                        _ => fail Error.at(.SyntaxError, "internal empty helper stack", name, open_line, open_col),
+                    }
+                    let top: u64 = tpl_stack.len() - 1u64
+                    template_push_el(mut tpl_stack[top], .HelperBlock(Box.new(move root_node)), open_line, open_col)
+                },
+                .Decorator { node, open_line, open_col } => {
+                    let close_name: str = if is_at_tag_end(bs, pos, 0u8) {
+                        ""
+                    } else {
+                        parse_identifier_at(source, bs, mut pos) catch {
+                            e => fail e.with_location(name, tag_line, tag_col),
+                        }
+                    }
+                    let close_omit_pro: bool = consume_tag_end(bs, mut pos, 0u8) catch {
+                        e => fail e.with_location(name, tag_line, tag_col),
+                    }
+                    if omit_pre { trim_prev_raw_all_ws(mut tpl_stack) }
+                    omit_pro_ws = close_omit_pro
+                    trim_line_required = process_standalone(mut tpl_stack, bs, tag_start, pos, true, options.is_partial)
+
+                    let expected: str = match node.name.as_name() {
+                        .Some(en) => en.to_owned(),
+                        .None => "",
+                    }
+                    if !close_name.is_empty() && close_name != expected {
+                        fail Error.at(
+                            .MismatchingClosedDecorator,
+                            "expected `{{/${expected}}}`, found `{{/${close_name}}}`",
+                            name,
+                            tag_line,
+                            tag_col,
+                        )
+                    }
+                    let cur_tpl: TemplateAst = tpl_stack.pop() catch { std.NotFound { .. } => TemplateAst.new(.None) }
+                    node.template = .Some(move cur_tpl)
+                    let top: u64 = tpl_stack.len() - 1u64
+                    template_push_el(mut tpl_stack[top], .DecoratorBlock(Box.new(move node)), open_line, open_col)
+                },
+                .Partial { node, open_line, open_col } => {
+                    let close_name: str = if is_at_tag_end(bs, pos, 0u8) {
+                        ""
+                    } else {
+                        let pn: Param = parse_partial_name_at(source, bs, mut pos, 0u64) catch {
+                            e => fail e.with_location(name, tag_line, tag_col),
+                        }
+                        match pn.as_name() {
+                            .Some(s) => s.to_owned(),
+                            .None => "",
+                        }
+                    }
+                    let close_omit_pro: bool = consume_tag_end(bs, mut pos, 0u8) catch {
+                        e => fail e.with_location(name, tag_line, tag_col),
+                    }
+                    if omit_pre { trim_prev_raw_all_ws(mut tpl_stack) }
+                    omit_pro_ws = close_omit_pro
+                    trim_line_required = process_standalone(mut tpl_stack, bs, tag_start, pos, true, options.is_partial)
+
+                    let expected: str = match node.name.as_name() {
+                        .Some(en) => en.to_owned(),
+                        .None => "",
+                    }
+                    if !close_name.is_empty() && !expected.is_empty() && close_name != expected {
+                        fail Error.at(
+                            .MismatchingClosedDecorator,
+                            "expected `{{/${expected}}}`, found `{{/${close_name}}}`",
+                            name,
+                            tag_line,
+                            tag_col,
+                        )
+                    }
+                    let cur_tpl: TemplateAst = tpl_stack.pop() catch { std.NotFound { .. } => TemplateAst.new(.None) }
+                    node.template = .Some(move cur_tpl)
+                    let top: u64 = tpl_stack.len() - 1u64
+                    template_push_el(mut tpl_stack[top], .PartialBlock(Box.new(move node)), open_line, open_col)
+                },
+            }
+            continue
+        }
+
+        // 2k. Caret `{{^}}` (else divider) OR Mustache inverted section `{{^section}}...{{/section}}`
+        if pos < n && bs[pos] == '^' {
+            pos += 1u64
+            skip_ws(bs, mut pos)
+            if is_at_tag_end(bs, pos, 0u8) {
+                // Bare `{{^}}` inverse divider
+                let inv_omit_pro: bool = consume_tag_end(bs, mut pos, 0u8) catch {
+                    e => fail e.with_location(name, tag_line, tag_col),
+                }
+                if omit_pre { trim_prev_raw_all_ws(mut tpl_stack) }
+                omit_pro_ws = inv_omit_pro
+                trim_line_required = process_standalone(mut tpl_stack, bs, tag_start, pos, true, options.is_partial)
+                attach_else_branch(mut block_stack, mut tpl_stack, name, tag_line, tag_col)?
+                continue
+            } else {
+                // Mustache inverted section `{{^section}}...{{/section}}`
+                let sname: Param = parse_expr_name_at(source, bs, mut pos, 0u64) catch {
+                    e => fail e.with_location(name, tag_line, tag_col),
+                }
+                let (sparams, shash, sbp, s_omit_pro) = parse_args_until_end(source, bs, mut pos, 0u8, true) catch {
+                    e => fail e.with_location(name, tag_line, tag_col),
+                }
+                if omit_pre { trim_prev_raw_all_ws(mut tpl_stack) }
+                omit_pro_ws = s_omit_pro
+                trim_line_required = process_standalone(mut tpl_stack, bs, tag_start, pos, true, options.is_partial)
+                let indent_before: bool = trim_line_required && !omit_pre
+                let snode = HelperCallNode {
+                    name: move sname,
+                    params: move sparams,
+                    hash: move shash,
+                    block_param: move sbp,
+                    template: .None,
+                    inverse: .None,
+                    is_block: true,
+                    is_inverted_section: true,
+                    indent_before_write: indent_before,
+                }
+                block_stack.push(.Helper {
+                    heads: [move snode],
+                    has_final_else: false,
+                    open_line: tag_line,
+                    open_col: tag_col,
+                })
+                tpl_stack.push(TemplateAst.new(.None))
+                continue
+            }
+        }
+
+        // 2l. `{{else}}` or `{{else if ...}}` / `{{~else if ...~}}`
+        if starts_with_bytes(bs, pos, "else")
+            && (pos + 4u64 >= n || (!is_symbol_char(bs[pos + 4u64]) && bs[pos + 4u64] != '.' && bs[pos + 4u64] != '/'))
+        {
+            pos += 4u64
+            skip_ws(bs, mut pos)
+            if is_at_tag_end(bs, pos, 0u8) {
+                let e_omit_pro: bool = consume_tag_end(bs, mut pos, 0u8) catch {
+                    e => fail e.with_location(name, tag_line, tag_col),
+                }
+                if omit_pre { trim_prev_raw_all_ws(mut tpl_stack) }
+                omit_pro_ws = e_omit_pro
+                trim_line_required = process_standalone(mut tpl_stack, bs, tag_start, pos, true, options.is_partial)
+                attach_else_branch(mut block_stack, mut tpl_stack, name, tag_line, tag_col)?
+                continue
+            } else {
+                // Chained inverse helper: `{{else if ...}}`, `{{else unless ...}}`, `{{else eq a b}}`
+                let cname: Param = parse_expr_name_at(source, bs, mut pos, 0u64) catch {
+                    e => fail e.with_location(name, tag_line, tag_col),
+                }
+                let (cparams, chash, cbp, c_omit_pro) = parse_args_until_end(source, bs, mut pos, 0u8, true) catch {
+                    e => fail e.with_location(name, tag_line, tag_col),
+                }
+                if omit_pre { trim_prev_raw_all_ws(mut tpl_stack) }
+                omit_pro_ws = c_omit_pro
+                trim_line_required = process_standalone(mut tpl_stack, bs, tag_start, pos, true, options.is_partial)
+                let indent_before: bool = trim_line_required && !omit_pre
+                let cnode = HelperCallNode {
+                    name: move cname,
+                    params: move cparams,
+                    hash: move chash,
+                    block_param: move cbp,
+                    template: .None,
+                    inverse: .None,
+                    is_block: true,
+                    is_inverted_section: false,
+                    indent_before_write: indent_before,
+                }
+                attach_else_chain(mut block_stack, mut tpl_stack, move cnode, name, tag_line, tag_col)?
+                continue
+            }
+        }
+
+        // 2m. Standard double-mustache expression `{{ expr }}`
+        let ename: Param = parse_expr_name_at(source, bs, mut pos, 0u64) catch {
+            e => fail e.with_location(name, tag_line, tag_col),
+        }
+        let (eparams, ehash, _, e_omit_pro) = parse_args_until_end(source, bs, mut pos, 0u8, false) catch {
+            e => fail e.with_location(name, tag_line, tag_col),
+        }
+        if omit_pre { trim_prev_raw_all_ws(mut tpl_stack) }
+        omit_pro_ws = e_omit_pro
+        trim_line_required = false
+        let node = HelperCallNode {
+            name: move ename,
+            params: move eparams,
+            hash: move ehash,
+            block_param: .None,
+            template: .None,
+            inverse: .None,
+            is_block: false,
+            is_inverted_section: false,
+            indent_before_write: false,
+        }
+        let top: u64 = tpl_stack.len() - 1u64
+        template_push_el(mut tpl_stack[top], .Expression(Box.new(move node)), tag_line, tag_col)
+    }
+
+    if !block_stack.is_empty() {
+        let unclosed: OpenBlock = block_stack.pop() catch {
+            _ => fail Error.new(.UnclosedTag, "unclosed block"),
+        }
+        match move unclosed {
+            .Helper { heads, open_line, open_col, .. } => {
+                let hname: str = match heads[0u64].name.as_name() {
+                    .Some(s) => s.to_owned(),
+                    .None => "block",
+                }
+                fail Error.at(.UnclosedTag, "unclosed helper block `{{#${hname}}}`", name, open_line, open_col)
+            },
+            .Decorator { node, open_line, open_col } => {
+                let dname: str = match node.name.as_name() {
+                    .Some(s) => s.to_owned(),
+                    .None => "decorator",
+                }
+                fail Error.at(.UnclosedTag, "unclosed decorator block `{{#*${dname}}}`", name, open_line, open_col)
+            },
+            .Partial { node, open_line, open_col } => {
+                let pname: str = match node.name.as_name() {
+                    .Some(s) => s.to_owned(),
+                    .None => "partial",
+                }
+                fail Error.at(.UnclosedTag, "unclosed partial block `{{#>${pname}}}`", name, open_line, open_col)
+            },
+        }
+    }
+
+    tpl_stack.pop() catch { std.NotFound { .. } => TemplateAst.new(name) }
+}
+
+priv fn attach_else_branch(
+    mut block_stack: Vec<OpenBlock>,
+    mut tpl_stack: Vec<TemplateAst>,
+    name: Option<str>,
+    line: u32,
+    col: u32,
+) fails { Error } {
+    if block_stack.is_empty() {
+        fail Error.at(.SyntaxError, "unexpected `{{else}}` outside block", name, line, col)
+    }
+    let top_blk: OpenBlock = block_stack.pop() catch {
+        _ => fail Error.at(.SyntaxError, "unexpected `{{else}}` outside block", name, line, col),
+    }
+    match move top_blk {
+        .Helper { heads, has_final_else, open_line, open_col } => {
+            if has_final_else {
+                fail Error.at(.SyntaxError, "duplicate `{{else}}` branch", name, line, col)
+            }
+            let cur_tpl: TemplateAst = tpl_stack.pop() catch { std.NotFound { .. } => TemplateAst.new(.None) }
+            let last_idx: u64 = heads.len() - 1u64
+            heads[last_idx].template = .Some(move cur_tpl)
+            block_stack.push(.Helper {
+                heads: move heads,
+                has_final_else: true,
+                open_line,
+                open_col,
+            })
+            tpl_stack.push(TemplateAst.new(.None))
+        },
+        _ => fail Error.at(.SyntaxError, "`{{else}}` is only valid inside helper blocks", name, line, col),
+    }
+}
+
+priv fn attach_else_chain(
+    mut block_stack: Vec<OpenBlock>,
+    mut tpl_stack: Vec<TemplateAst>,
+    move next_head: HelperCallNode,
+    name: Option<str>,
+    line: u32,
+    col: u32,
+) fails { Error } {
+    if block_stack.is_empty() {
+        fail Error.at(.SyntaxError, "unexpected `{{else ...}}` outside block", name, line, col)
+    }
+    let top_blk: OpenBlock = block_stack.pop() catch {
+        _ => fail Error.at(.SyntaxError, "unexpected `{{else ...}}` outside block", name, line, col),
+    }
+    match move top_blk {
+        .Helper { heads, has_final_else, open_line, open_col } => {
+            if has_final_else {
+                fail Error.at(.SyntaxError, "`{{else ...}}` cannot appear after final `{{else}}`", name, line, col)
+            }
+            let cur_tpl: TemplateAst = tpl_stack.pop() catch { std.NotFound { .. } => TemplateAst.new(.None) }
+            let last_idx: u64 = heads.len() - 1u64
+            heads[last_idx].template = .Some(move cur_tpl)
+            heads.push(move next_head)
+            block_stack.push(.Helper {
+                heads: move heads,
+                has_final_else: false,
+                open_line,
+                open_col,
+            })
+            tpl_stack.push(TemplateAst.new(.None))
+        },
+        _ => fail Error.at(.SyntaxError, "`{{else ...}}` is only valid inside helper blocks", name, line, col),
+    }
+}

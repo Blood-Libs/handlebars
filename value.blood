@@ -1,0 +1,933 @@
+/// JSON-compatible dynamic `Value` model, single-pass RFC 8259 JSON parser,
+/// `std.json.Value` bridge, truthiness, ordering, and zero-copy accessors.
+namespace handlebars
+
+/// Single key-value entry inside `Value.Object`, preserving insertion order.
+pub struct ObjectEntry {
+    pub key: str
+    pub value: Value
+}
+
+/// Dynamic JSON-compatible data value for Handlebars contexts and helpers.
+pub enum Value {
+    Null
+    Bool(bool)
+    Int(i64)
+    Float(f64)
+    String(str)
+    Array(Vec<Value>)
+    Object(Vec<ObjectEntry>)
+}
+
+impl std.Eq for ObjectEntry {
+    fn eq(a: Self, b: Self) -> bool {
+        a.key == b.key && a.value == b.value
+    }
+}
+
+impl std.Eq for Value {
+    fn eq(a: Self, b: Self) -> bool {
+        value_eq(a, b)
+    }
+}
+
+/// Construct `Value.Null`.
+pub fn Value.null() -> Value { .Null }
+
+/// Construct `Value.Bool`.
+pub fn Value.from_bool(b: bool) -> Value { .Bool(b) }
+
+/// Construct `Value.Int`.
+pub fn Value.from_i64(n: i64) -> Value { .Int(n) }
+
+/// Construct `Value.Int` (or `Value.Float` if `n > i64.MAX`).
+pub fn Value.from_u64(n: u64) -> Value {
+    if n <= 9223372036854775807u64 {
+        .Int(n.to_i64())
+    } else {
+        .Float(n.to_f64())
+    }
+}
+
+/// Construct `Value.Float`.
+pub fn Value.from_f64(x: f64) -> Value { .Float(x) }
+
+/// Construct `Value.String`.
+pub fn Value.from_str(s: str) -> Value { .String(s.clone()) }
+
+/// Construct `Value.Array` by moving `items`.
+pub fn Value.from_array(move items: Vec<Value>) -> Value { .Array(move items) }
+
+/// Construct an empty `Value.Object`.
+pub fn Value.empty_object() -> Value { .Object([]) }
+
+/// Construct `Value.Object` by moving `entries`.
+pub fn Value.from_entries(move entries: Vec<ObjectEntry>) -> Value { .Object(move entries) }
+
+/// Ergonomic insertion-order-preserving builder for `Value.Object`.
+pub struct ObjectBuilder {
+    priv entries: Vec<ObjectEntry>
+}
+
+/// Start building a `Value.Object`.
+pub fn Value.object() -> ObjectBuilder {
+    ObjectBuilder { entries: [] }
+}
+
+/// Set or overwrite `key` with `val` in `b`.
+pub fn ObjectBuilder.set(mut b: ObjectBuilder, key: str, move val: Value) {
+    let n: u64 = b.entries.len()
+    let i: u64 = 0u64
+    while i < n {
+        if b.entries[i].key == key {
+            b.entries[i].value = move val
+            return
+        }
+        i += 1u64
+    }
+    if n == 0u64 {
+        b.entries.reserve(8u64)
+    }
+    b.entries.push(ObjectEntry { key: key.clone(), value: move val })
+}
+
+/// Finalize `b` into a `Value.Object`.
+pub fn ObjectBuilder.build(move b: ObjectBuilder) -> Value {
+    let ObjectBuilder { entries } = move b
+    .Object(move entries)
+}
+
+// ============================================================================
+// Zero-Copy Accessors & Predicates
+// ============================================================================
+
+/// True iff `v` is `Value.Null`.
+pub fn Value.is_null(v: Value) -> bool { v is .Null }
+
+/// Return the inner `bool` when `v` is `Value.Bool`, else `.None`.
+pub fn Value.as_bool(v: Value) -> Option<bool> {
+    match v {
+        .Bool(b) => .Some(b),
+        _ => .None,
+    }
+}
+
+/// Return the inner `i64` when `v` is `Value.Int`, else `.None`.
+pub fn Value.as_i64(v: Value) -> Option<i64> {
+    match v {
+        .Int(n) => .Some(n),
+        _ => .None,
+    }
+}
+
+/// Return `v` as `f64` when numeric, else `.None`.
+pub fn Value.as_f64(v: Value) -> Option<f64> {
+    match v {
+        .Int(n) => .Some(n.to_f64()),
+        .Float(x) => .Some(x),
+        _ => .None,
+    }
+}
+
+/// Borrow the inner string when `v` is `Value.String`, else `.None` (0 copies).
+pub fn Value.as_str_view(v: Value) -> Option<view str> {
+    match v {
+        .String(s) => .Some(s),
+        _ => .None,
+    }
+}
+
+/// Return length for `Array`, `Object`, or `String` (in bytes), or `0` for scalars.
+pub fn Value.len(v: Value) -> u64 {
+    match v {
+        .Array(xs) => xs.len(),
+        .Object(es) => es.len(),
+        .String(s) => s.len(),
+        _ => 0u64,
+    }
+}
+
+/// Borrow the value stored under `key` inside `Value.Object` (last-key-wins, 0 copies).
+pub fn Value.get_view(v: Value, key: str) -> Option<view Value> {
+    match v {
+        .Object(entries) => {
+            let i: u64 = entries.len()
+            while i > 0u64 {
+                i -= 1u64
+                if entries[i].key == key {
+                    return .Some(entries[i].value)
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+/// Borrow element `idx` inside `Value.Array` (0 copies).
+pub fn Value.at_view(v: Value, idx: u64) -> Option<view Value> {
+    match v {
+        .Array(items) => items.get_view(idx),
+        _ => .None,
+    }
+}
+
+/// Handlebars / `handlebars-rust` truthiness semantics.
+/// When `include_zero` is `false`, `0` and `0.0` are falsy; `NaN` is always falsy.
+pub fn Value.is_truthy(v: Value, include_zero: bool) -> bool {
+    match v {
+        .Null => false,
+        .Bool(b) => b,
+        .Int(n) => if include_zero { true } else { n != 0i64 },
+        .Float(x) => {
+            if std.f64.is_nan(x) {
+                false
+            } else if include_zero {
+                std.f64.is_finite(x)
+            } else {
+                x != 0.0 && std.f64.is_finite(x)
+            }
+        },
+        .String(s) => !s.is_empty(),
+        .Array(xs) => !xs.is_empty(),
+        .Object(es) => !es.is_empty(),
+    }
+}
+
+// ============================================================================
+// Comparison & Equality (matching `handlebars-rust` helper_extras.rs)
+// ============================================================================
+
+/// Exact comparison between signed 64-bit integer `a` and IEEE-754 float `b`.
+priv fn cmp_i64_f64(a: i64, b: f64) -> Option<Ordering> {
+    if std.f64.is_nan(b) {
+        return .None
+    }
+    // 2^63 = 9223372036854775808.0 is exact in f64; every i64 is strictly less than 2^63.
+    // -2^63 = -9223372036854775808.0 is exact in f64.
+    if b >= 9223372036854775808.0 {
+        return .Some(.Less)
+    }
+    if b < -9223372036854775808.0 {
+        return .Some(.Greater)
+    }
+    // Truncate b toward zero; since |b| < 2^63 (or b == -2^63), b.to_i64() is exact for its integer part.
+    let bi: i64 = b.to_i64()
+    let bf: f64 = bi.to_f64()
+    if a < bi {
+        .Some(.Less)
+    } else if a > bi {
+        .Some(.Greater)
+    } else if b > bf {
+        .Some(.Less)
+    } else if b < bf {
+        .Some(.Greater)
+    } else {
+        .Some(.Equal)
+    }
+}
+
+/// Exact comparison between two floats (`NaN` returns `.None`).
+priv fn cmp_f64(a: f64, b: f64) -> Option<Ordering> {
+    if std.f64.is_nan(a) || std.f64.is_nan(b) {
+        .None
+    } else if a < b {
+        .Some(.Less)
+    } else if a > b {
+        .Some(.Greater)
+    } else {
+        .Some(.Equal)
+    }
+}
+
+/// Try parsing a string as a numeric `Value` (`Int` or `Float`) for mixed number-string comparisons.
+priv fn parse_numeric_str(s: str) -> Option<Value> {
+    let bs: [u8] = s
+    if bs.len() == 0u64 {
+        return .None
+    }
+    let pos: u64 = 0u64
+    let res: Result<Value, Error> = try { parse_json_number_at(bs, mut pos)? }
+    match res {
+        .Ok(v) if pos == bs.len() => .Some(v),
+        _ => .None,
+    }
+}
+
+/// Compare two numeric `Value`s (`Int`/`Float`) with exact numeric ordering.
+priv fn cmp_numbers(a: Value, b: Value) -> Option<Ordering> {
+    match (a, b) {
+        (.Int(x), .Int(y)) => {
+            if x < y { .Some(.Less) }
+            else if x > y { .Some(.Greater) }
+            else { .Some(.Equal) }
+        },
+        (.Int(x), .Float(y)) => cmp_i64_f64(x, y),
+        (.Float(x), .Int(y)) => match cmp_i64_f64(y, x) {
+            .Some(.Less) => .Some(.Greater),
+            .Some(.Greater) => .Some(.Less),
+            .Some(.Equal) => .Some(.Equal),
+            .None => .None,
+        },
+        (.Float(x), .Float(y)) => cmp_f64(x, y),
+        _ => .None,
+    }
+}
+
+/// Value comparison matching `handlebars-rust`'s `gt`/`gte`/`lt`/`lte`:
+/// compares numbers numerically, strings lexicographically, booleans (`false < true`),
+/// and coerces numeric strings when paired with numbers.
+pub fn value_cmp(a: Value, b: Value) -> Option<Ordering> {
+    match (a, b) {
+        (.Int(_), .Int(_)) | (.Int(_), .Float(_)) | (.Float(_), .Int(_)) | (.Float(_), .Float(_)) => {
+            cmp_numbers(a, b)
+        },
+        (.String(x), .String(y)) => .Some(std.Ord.cmp(x, y)),
+        (.Bool(x), .Bool(y)) => {
+            if x == y { .Some(.Equal) }
+            else if !x && y { .Some(.Less) }
+            else { .Some(.Greater) }
+        },
+        (.Int(_), .String(s)) | (.Float(_), .String(s)) => {
+            match parse_numeric_str(s) {
+                .Some(bn) => cmp_numbers(a, bn),
+                .None => .None,
+            }
+        },
+        (.String(s), .Int(_)) | (.String(s), .Float(_)) => {
+            match parse_numeric_str(s) {
+                .Some(an) => cmp_numbers(an, b),
+                .None => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+/// Value equality matching `handlebars-rust`'s `eq`/`ne`:
+/// compares numbers by value (`5 == 5.0`), other types structurally (order-insensitive for objects).
+pub fn value_eq(a: Value, b: Value) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true,
+        (.Bool(x), .Bool(y)) => x == y,
+        (.Int(_), .Int(_)) | (.Int(_), .Float(_)) | (.Float(_), .Int(_)) | (.Float(_), .Float(_)) => {
+            cmp_numbers(a, b) is .Some(.Equal)
+        },
+        (.String(x), .String(y)) => x == y,
+        (.Array(xs), .Array(ys)) => {
+            let n: u64 = xs.len()
+            if n != ys.len() {
+                return false
+            }
+            let i: u64 = 0u64
+            while i < n {
+                if !value_eq(xs[i], ys[i]) {
+                    return false
+                }
+                i += 1u64
+            }
+            true
+        },
+        (.Object(xe), .Object(ye)) => {
+            let n: u64 = xe.len()
+            if n != ye.len() {
+                return false
+            }
+            let i: u64 = 0u64
+            while i < n {
+                let k: view str = xe[i].key
+                match b.get_view(k) {
+                    .Some(yv) => {
+                        if !value_eq(xe[i].value, yv) {
+                            return false
+                        }
+                    },
+                    .None => return false,
+                }
+                i += 1u64
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+// ============================================================================
+// Rendering (`JsonRender` parity)
+// ============================================================================
+
+/// Format `f64` matching `serde_json` / Handlebars display (shortest decimal).
+priv fn push_f64_display(mut out: std.text.Builder, x: f64) {
+    if std.f64.is_nan(x) {
+        out.push_str("NaN")
+        return
+    }
+    if !std.f64.is_finite(x) {
+        if x < 0.0 { out.push_str("-inf") } else { out.push_str("inf") }
+        return
+    }
+    let tmp: str = ""
+    std.text.push_f64_shortest(mut tmp, x)
+    out.push_str(tmp)
+}
+
+/// Append `v` formatted per `handlebars-rust` `JsonRender` directly into `out` (unescaped).
+pub fn Value.render_into(v: Value, mut out: std.text.Builder) {
+    match v {
+        .Null => {},
+        .Bool(b) => out.push_bool(b),
+        .Int(n) => out.push_i64(n),
+        .Float(x) => push_f64_display(mut out, x),
+        .String(s) => out.push_str(s),
+        .Array(xs) => {
+            out.push_byte('[')
+            let n: u64 = xs.len()
+            let i: u64 = 0u64
+            while i < n {
+                if i > 0u64 {
+                    out.push_str(", ")
+                }
+                xs[i].render_into(mut out)
+                i += 1u64
+            }
+            out.push_byte(']')
+        },
+        .Object(_) => out.push_str("[object]"),
+    }
+}
+
+/// Render `v` into an owned `str` matching `handlebars-rust` `JsonRender`.
+pub fn Value.render_str(v: Value) -> str {
+    match v {
+        .Null => "",
+        .Bool(b) => if b { "true" } else { "false" },
+        .String(s) => s.clone(),
+        .Object(_) => "[object]",
+        _ => {
+            let out = std.text.Builder.with_capacity(32u64)
+            v.render_into(mut out)
+            out.finish()
+        },
+    }
+}
+
+/// Merge a base `Value` with hash overrides (for partial contexts `{{> p ctx k=v}}`),
+/// matching `handlebars-rust` `context::merge_json`.
+priv fn merge_value_with_hash(base: Value, hash: [HashEntry]) -> Value {
+    if hash.len() == 0u64 {
+        return base.clone()
+    }
+    let builder = Value.object()
+    match base {
+        .Object(entries) => {
+            for e in entries {
+                builder.set(e.key, e.value.clone())
+            }
+        },
+        .Array(items) => {
+            let n: u64 = items.len()
+            let i: u64 = 0u64
+            while i < n {
+                let k: str = ""
+                std.text.push_u64(mut k, i)
+                builder.set(k, items[i].clone())
+                i += 1u64
+            }
+        },
+        .String(s) => {
+            let idx: u64 = 0u64
+            for ch in s.chars() {
+                let k: str = ""
+                std.text.push_u64(mut k, idx)
+                let cs = std.text.Builder.with_capacity(4u64)
+                let _ = cs.push_scalar(ch)
+                builder.set(k, .String(cs.finish()))
+                idx += 1u64
+            }
+        },
+        _ => {},
+    }
+    for h in hash {
+        builder.set(h.key, h.param.value.clone())
+    }
+    builder.build()
+}
+
+// ============================================================================
+// Bridge from `std.json.Value` & Direct Single-Pass RFC 8259 JSON Parser
+// ============================================================================
+
+/// Convert a `std.json.Value` into a `handlebars.Value`.
+pub fn Value.from_std_json(jv: std.json.Value) -> Value {
+    match jv {
+        .Null => .Null,
+        .Bool { value } => .Bool(value),
+        .Number { value } => {
+            let bs: [u8] = value.text
+            let pos: u64 = 0u64
+            let parsed: Result<Value, Error> = try { parse_json_number_at(bs, mut pos)? }
+            match parsed {
+                .Ok(num) => num,
+                .Err(_) => .Null,
+            }
+        },
+        .Str { value } => .String(value.clone()),
+        .List { items } => {
+            let n: u64 = items.len()
+            let out: Vec<Value> = Vec.with_capacity<Value>(n)
+            let i: u64 = 0u64
+            while i < n {
+                out.push(Value.from_std_json(items.get(i)))
+                i += 1u64
+            }
+            .Array(move out)
+        },
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let builder = Value.object()
+            let i: u64 = 0u64
+            while i < n {
+                builder.set(keys.get(i), Value.from_std_json(values.get(i)))
+                i += 1u64
+            }
+            builder.build()
+        },
+    }
+}
+
+priv const MAX_JSON_DEPTH: u64 = 128u64
+
+/// Parse strict RFC 8259 JSON directly from `src` into `handlebars.Value` in a single pass
+/// (zero intermediate DOM).
+pub fn Value.parse_json(src: str) -> Value fails { Error } {
+    let bs: [u8] = src
+    Value.parse_json_bytes(bs)?
+}
+
+/// Parse strict RFC 8259 JSON directly from UTF-8 `bytes` into `handlebars.Value`.
+pub fn Value.parse_json_bytes(bytes: [u8]) -> Value fails { Error } {
+    std.bytes.validate_utf8(bytes) catch {
+        std.Malformed { at } => fail Error.new(.InvalidJson, "invalid UTF-8 at byte $at"),
+    }
+    let pos: u64 = 0u64
+    let v = parse_json_value_at(bytes, mut pos, 0u64)?
+    skip_json_ws(bytes, mut pos)
+    if pos != bytes.len() {
+        fail Error.new(.InvalidJson, "trailing characters at byte $pos")
+    }
+    v
+}
+
+@inline
+priv fn is_json_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+@inline
+priv fn skip_json_ws(bytes: [u8], mut pos: u64) {
+    let n: u64 = bytes.len()
+    while pos < n && is_json_ws(bytes[pos]) {
+        pos += 1u64
+    }
+}
+
+priv fn parse_json_value_at(bytes: [u8], mut pos: u64, depth: u64) -> Value fails { Error } {
+    if depth > MAX_JSON_DEPTH {
+        fail Error.new(.InvalidJson, "maximum JSON nesting depth exceeded")
+    }
+    skip_json_ws(bytes, mut pos)
+    let n: u64 = bytes.len()
+    if pos >= n {
+        fail Error.new(.InvalidJson, "unexpected end of JSON input")
+    }
+    let c: u8 = bytes[pos]
+    if c == '"' {
+        let s = parse_quoted_str_at(bytes, mut pos, '"')?
+        .String(move s)
+    } else if c == '{' {
+        parse_json_object_at(bytes, mut pos, depth + 1u64)?
+    } else if c == '[' {
+        parse_json_array_at(bytes, mut pos, depth + 1u64)?
+    } else if c == 't' {
+        if pos + 4u64 <= n
+            && bytes[pos + 1u64] == 'r'
+            && bytes[pos + 2u64] == 'u'
+            && bytes[pos + 3u64] == 'e'
+        {
+            pos += 4u64
+            .Bool(true)
+        } else {
+            fail Error.new(.InvalidJson, "invalid literal at byte $pos")
+        }
+    } else if c == 'f' {
+        if pos + 5u64 <= n
+            && bytes[pos + 1u64] == 'a'
+            && bytes[pos + 2u64] == 'l'
+            && bytes[pos + 3u64] == 's'
+            && bytes[pos + 4u64] == 'e'
+        {
+            pos += 5u64
+            .Bool(false)
+        } else {
+            fail Error.new(.InvalidJson, "invalid literal at byte $pos")
+        }
+    } else if c == 'n' {
+        if pos + 4u64 <= n
+            && bytes[pos + 1u64] == 'u'
+            && bytes[pos + 2u64] == 'l'
+            && bytes[pos + 3u64] == 'l'
+        {
+            pos += 4u64
+            .Null
+        } else {
+            fail Error.new(.InvalidJson, "invalid literal at byte $pos")
+        }
+    } else if c == '-' || (c >= '0' && c <= '9') {
+        parse_json_number_at(bytes, mut pos)?
+    } else {
+        fail Error.new(.InvalidJson, "unexpected byte at $pos")
+    }
+}
+
+priv fn parse_json_array_at(bytes: [u8], mut pos: u64, depth: u64) -> Value fails { Error } {
+    pos += 1u64
+    skip_json_ws(bytes, mut pos)
+    let n: u64 = bytes.len()
+    let items: Vec<Value> = []
+    if pos < n && bytes[pos] == ']' {
+        pos += 1u64
+        return .Array(move items)
+    }
+    loop {
+        let elem = parse_json_value_at(bytes, mut pos, depth)?
+        items.push(move elem)
+        skip_json_ws(bytes, mut pos)
+        if pos >= n {
+            fail Error.new(.InvalidJson, "unterminated JSON array")
+        }
+        let d: u8 = bytes[pos]
+        if d == ',' {
+            pos += 1u64
+            continue
+        } else if d == ']' {
+            pos += 1u64
+            break .Array(move items)
+        } else {
+            fail Error.new(.InvalidJson, "expected `,` or `]` at byte $pos")
+        }
+    }
+}
+
+priv fn parse_json_object_at(bytes: [u8], mut pos: u64, depth: u64) -> Value fails { Error } {
+    pos += 1u64
+    skip_json_ws(bytes, mut pos)
+    let n: u64 = bytes.len()
+    let builder = Value.object()
+    if pos < n && bytes[pos] == '}' {
+        pos += 1u64
+        return builder.build()
+    }
+    loop {
+        skip_json_ws(bytes, mut pos)
+        if pos >= n || bytes[pos] != '"' {
+            fail Error.new(.InvalidJson, "expected object key string at byte $pos")
+        }
+        let key = parse_quoted_str_at(bytes, mut pos, '"')?
+        skip_json_ws(bytes, mut pos)
+        if pos >= n || bytes[pos] != ':' {
+            fail Error.new(.InvalidJson, "expected `:` after object key at byte $pos")
+        }
+        pos += 1u64
+        let val = parse_json_value_at(bytes, mut pos, depth)?
+        builder.set(key, move val)
+        skip_json_ws(bytes, mut pos)
+        if pos >= n {
+            fail Error.new(.InvalidJson, "unterminated JSON object")
+        }
+        let d: u8 = bytes[pos]
+        if d == ',' {
+            pos += 1u64
+            continue
+        } else if d == '}' {
+            pos += 1u64
+            break builder.build()
+        } else {
+            fail Error.new(.InvalidJson, "expected `,` or `}` at byte $pos")
+        }
+    }
+}
+
+priv fn hex_val(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' { .Some((b - '0').to_u32()) }
+    else if b >= 'a' && b <= 'f' { .Some((b - 'a' + 10u8).to_u32()) }
+    else if b >= 'A' && b <= 'F' { .Some((b - 'A' + 10u8).to_u32()) }
+    else { .None }
+}
+
+priv fn parse_hex4(bytes: [u8], pos: u64) -> Option<u32> {
+    if pos + 4u64 > bytes.len() {
+        return .None
+    }
+    let d0: u32 = hex_val(bytes[pos])?
+    let d1: u32 = hex_val(bytes[pos + 1u64])?
+    let d2: u32 = hex_val(bytes[pos + 2u64])?
+    let d3: u32 = hex_val(bytes[pos + 3u64])?
+    .Some((d0 << 12u32) | (d1 << 8u32) | (d2 << 4u32) | d3)
+}
+
+/// Parse a double-quoted or single-quoted JSON/Handlebars string starting at `bytes[pos] == quote`.
+/// Shared by both the RFC 8259 JSON parser and the Handlebars template literal parser.
+priv fn parse_quoted_str_at(bytes: [u8], mut pos: u64, quote: u8) -> str fails { Error } {
+    let n: u64 = bytes.len()
+    if pos >= n || bytes[pos] != quote {
+        fail Error.new(.InvalidJson, "expected string opening quote at byte $pos")
+    }
+    pos += 1u64
+    let start: u64 = pos
+    // Fast path: scan for closing quote with no backslash escapes and no invalid control bytes.
+    let i: u64 = pos
+    while i < n {
+        let b: u8 = bytes[i]
+        if b == quote {
+            pos = i + 1u64
+            return std.text.from_utf8_slice(bytes[start..i]) catch {
+                std.Malformed { at } => fail Error.new(.InvalidJson, "invalid UTF-8 in string at $at"),
+            }
+        }
+        if b == '\\' {
+            break
+        }
+        if b < 0x20u8 && quote == '"' {
+            fail Error.new(.InvalidJson, "unescaped control character in string at byte $i")
+        }
+        i += 1u64
+    }
+    let out = std.text.Builder.with_capacity(if i > start { i - start + 16u64 } else { 16u64 })
+    if i > start {
+        out.push_utf8(bytes[start..i]) catch {
+            std.Malformed { at } => fail Error.new(.InvalidJson, "invalid UTF-8 in string at $at"),
+        }
+    }
+    let seg_start: u64 = i
+    while i < n {
+        let b: u8 = bytes[i]
+        if b == quote {
+            if seg_start < i {
+                out.push_utf8(bytes[seg_start..i]) catch {
+                    std.Malformed { at } => fail Error.new(.InvalidJson, "invalid UTF-8 in string at $at"),
+                }
+            }
+            pos = i + 1u64
+            return out.finish()
+        }
+        if b == '\\' {
+            if seg_start < i {
+                out.push_utf8(bytes[seg_start..i]) catch {
+                    std.Malformed { at } => fail Error.new(.InvalidJson, "invalid UTF-8 in string at $at"),
+                }
+            }
+            i += 1u64
+            if i >= n {
+                fail Error.new(.InvalidJson, "unterminated string escape")
+            }
+            let esc: u8 = bytes[i]
+            if esc == '"' { out.push_byte('"'); i += 1u64 }
+            else if esc == '\'' { out.push_byte('\''); i += 1u64 }
+            else if esc == '\\' { out.push_byte('\\'); i += 1u64 }
+            else if esc == '/' { out.push_byte('/'); i += 1u64 }
+            else if esc == 'b' { out.push_byte(8u8); i += 1u64 }
+            else if esc == 'f' { out.push_byte(12u8); i += 1u64 }
+            else if esc == 'n' { out.push_byte('\n'); i += 1u64 }
+            else if esc == 'r' { out.push_byte('\r'); i += 1u64 }
+            else if esc == 't' { out.push_byte('\t'); i += 1u64 }
+            else if esc == 'u' {
+                i += 1u64
+                let .Some(code) = parse_hex4(bytes, i) else {
+                    fail Error.new(.InvalidJson, "invalid \\u escape at byte $i")
+                }
+                i += 4u64
+                if code >= 0xD800u32 && code <= 0xDBFFu32 {
+                    // High surrogate: require trailing low surrogate \uDC00..\uDFFF
+                    if i + 6u64 <= n && bytes[i] == '\\' && bytes[i + 1u64] == 'u' {
+                        let .Some(lo) = parse_hex4(bytes, i + 2u64) else {
+                            fail Error.new(.InvalidJson, "invalid low surrogate escape at byte $i")
+                        }
+                        if lo >= 0xDC00u32 && lo <= 0xDFFFu32 {
+                            let cp: u32 = 0x10000u32 + (((code - 0xD800u32) << 10u32) | (lo - 0xDC00u32))
+                            let _ = out.push_scalar(cp)
+                            i += 6u64
+                        } else {
+                            fail Error.new(.InvalidJson, "unpaired high surrogate at byte $i")
+                        }
+                    } else {
+                        fail Error.new(.InvalidJson, "unpaired high surrogate at byte $i")
+                    }
+                } else if code >= 0xDC00u32 && code <= 0xDFFFu32 {
+                    fail Error.new(.InvalidJson, "unpaired low surrogate at byte $i")
+                } else {
+                    let _ = out.push_scalar(code)
+                }
+            } else {
+                fail Error.new(.InvalidJson, "invalid escape sequence at byte $i")
+            }
+            seg_start = i
+        } else if b < 0x20u8 && quote == '"' {
+            fail Error.new(.InvalidJson, "unescaped control character in string at byte $i")
+        } else {
+            i += 1u64
+        }
+    }
+    fail Error.new(.InvalidJson, "unterminated string literal")
+}
+
+/// Parse an RFC 8259 JSON number at `bytes[pos..]`, returning `Int(i64)` when exact integer
+/// within `i64` range, else `Float(f64)`.
+priv fn parse_json_number_at(bytes: [u8], mut pos: u64) -> Value fails { Error } {
+    let n: u64 = bytes.len()
+    let start: u64 = pos
+    if pos < n && bytes[pos] == '-' {
+        pos += 1u64
+    }
+    if pos >= n {
+        fail Error.new(.InvalidJson, "invalid number at byte $start")
+    }
+    if bytes[pos] == '0' {
+        pos += 1u64
+        if pos < n && bytes[pos] >= '0' && bytes[pos] <= '9' {
+            fail Error.new(.InvalidJson, "leading zero in number at byte $start")
+        }
+    } else if bytes[pos] >= '1' && bytes[pos] <= '9' {
+        while pos < n && bytes[pos] >= '0' && bytes[pos] <= '9' {
+            pos += 1u64
+        }
+    } else {
+        fail Error.new(.InvalidJson, "invalid number at byte $start")
+    }
+    let is_float: bool = false
+    if pos < n && bytes[pos] == '.' {
+        is_float = true
+        pos += 1u64
+        if pos >= n || bytes[pos] < '0' || bytes[pos] > '9' {
+            fail Error.new(.InvalidJson, "missing fractional digits at byte $start")
+        }
+        while pos < n && bytes[pos] >= '0' && bytes[pos] <= '9' {
+            pos += 1u64
+        }
+    }
+    if pos < n && (bytes[pos] == 'e' || bytes[pos] == 'E') {
+        is_float = true
+        pos += 1u64
+        if pos < n && (bytes[pos] == '+' || bytes[pos] == '-') {
+            pos += 1u64
+        }
+        if pos >= n || bytes[pos] < '0' || bytes[pos] > '9' {
+            fail Error.new(.InvalidJson, "missing exponent digits at byte $start")
+        }
+        while pos < n && bytes[pos] >= '0' && bytes[pos] <= '9' {
+            pos += 1u64
+        }
+    }
+    let num_str: str = std.text.from_utf8_slice(bytes[start..pos]) catch {
+        std.Malformed { at } => fail Error.new(.InvalidJson, "invalid UTF-8 in number at $at"),
+    }
+    if !is_float {
+        let neg_zero: bool = num_str == "-0"
+        if !neg_zero {
+            let as_i: Result<i64, Error> = try {
+                std.num.parse_i64(num_str) catch {
+                    std.Malformed { .. } => fail Error.new(.InvalidJson, "invalid integer"),
+                    std.Overflow { .. } => fail Error.new(.InvalidJson, "overflow"),
+                }
+            }
+            if as_i is .Ok(iv) {
+                return .Int(iv)
+            }
+        }
+    }
+    let fv: f64 = std.num.parse_f64(num_str) catch {
+        std.Malformed { .. } => fail Error.new(.InvalidJson, "invalid float \"$num_str\""),
+    }
+    .Float(fv)
+}
+
+/// Serialize `v` to compact RFC 8259 JSON text.
+pub fn Value.to_json_str(v: Value) -> str {
+    let out = std.text.Builder.with_capacity(64u64)
+    push_value_json(v, mut out)
+    out.finish()
+}
+
+priv fn push_json_str_escaped(mut out: std.text.Builder, s: str) {
+    out.push_byte('"')
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = bs[i]
+        if b == '"' || b == '\\' || b < 0x20u8 {
+            if start < i {
+                out.push_str(s[start..i])
+            }
+            if b == '"' { out.push_str("\\\"") }
+            else if b == '\\' { out.push_str("\\\\") }
+            else if b == '\n' { out.push_str("\\n") }
+            else if b == '\r' { out.push_str("\\r") }
+            else if b == '\t' { out.push_str("\\t") }
+            else if b == 8u8 { out.push_str("\\b") }
+            else if b == 12u8 { out.push_str("\\f") }
+            else {
+                out.push_str("\\u00")
+                out.push_hex(b.to_u64(), 2u64, .Lower)
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start == 0u64 {
+        out.push_str(s)
+    } else if start < n {
+        out.push_str(s[start..n])
+    }
+    out.push_byte('"')
+}
+
+priv fn push_value_json(v: Value, mut out: std.text.Builder) {
+    match v {
+        .Null => out.push_str("null"),
+        .Bool(b) => out.push_bool(b),
+        .Int(n) => out.push_i64(n),
+        .Float(x) => {
+            if std.f64.is_finite(x) {
+                push_f64_display(mut out, x)
+            } else {
+                out.push_str("null")
+            }
+        },
+        .String(s) => push_json_str_escaped(mut out, s),
+        .Array(xs) => {
+            out.push_byte('[')
+            let n: u64 = xs.len()
+            let i: u64 = 0u64
+            while i < n {
+                if i > 0u64 { out.push_byte(',') }
+                push_value_json(xs[i], mut out)
+                i += 1u64
+            }
+            out.push_byte(']')
+        },
+        .Object(es) => {
+            out.push_byte('{')
+            let n: u64 = es.len()
+            let i: u64 = 0u64
+            while i < n {
+                if i > 0u64 { out.push_byte(',') }
+                push_json_str_escaped(mut out, es[i].key)
+                out.push_byte(':')
+                push_value_json(es[i].value, mut out)
+                i += 1u64
+            }
+            out.push_byte('}')
+        },
+    }
+}

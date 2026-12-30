@@ -1,0 +1,308 @@
+/// High-level `Registry` API, pre-compiled template cache, and convenience entry points.
+namespace handlebars
+
+/// Pre-compiling Handlebars & Mustache template registry backed by `std.SecureMap`.
+///
+/// Templates and partials are compiled once into `TemplateAst` on registration and borrowed
+/// zero-copy via `get_view_str` on every `render` call.
+pub struct Registry {
+    priv templates: std.SecureMap<str, TemplateAst>
+    priv sources: std.SecureMap<str, str>
+    priv partial_flags: std.SecureMap<str, bool>
+    priv strict_mode: bool = false
+    priv dev_mode: bool = false
+    priv prevent_indent: bool = false
+    priv recursive_lookup: bool = false
+    priv mustache_sections: bool = true
+    priv escape_mode: EscapeMode = .Html
+    priv max_recursion_depth: u64 = 64u64
+}
+
+/// Create a new `Registry` with default Handlebars settings (HTML escape, non-strict, max recursion depth 64).
+pub fn Registry.new() -> Registry {
+    Registry.with_key(default_sip_key())
+}
+
+/// Create a new `Registry` with a caller-supplied SipHash key for internal template maps.
+pub fn Registry.with_key(key: std.crypto.SipKey) -> Registry {
+    Registry {
+        templates: std.SecureMap.with_key<str, TemplateAst>(key),
+        sources: std.SecureMap.with_key<str, str>(key),
+        partial_flags: std.SecureMap.with_key<str, bool>(key),
+    }
+}
+
+/// Enable or disable strict mode (accessing missing variables/keys fails with `ErrorKind.StrictModeError`).
+pub fn Registry.set_strict_mode(mut r: Registry, enabled: bool) {
+    r.strict_mode = enabled
+}
+
+/// Whether strict mode is currently enabled.
+pub fn Registry.strict_mode(r: Registry) -> bool {
+    r.strict_mode
+}
+
+/// Enable or disable dev mode (retains raw template sources so `render` recompiles dynamically on demand).
+pub fn Registry.set_dev_mode(mut r: Registry, enabled: bool) {
+    r.dev_mode = enabled
+}
+
+/// Whether dev mode is currently enabled.
+pub fn Registry.dev_mode(r: Registry) -> bool {
+    r.dev_mode
+}
+
+/// Enable or disable automatic indentation of standalone partials.
+pub fn Registry.set_prevent_indent(mut r: Registry, enabled: bool) {
+    r.prevent_indent = enabled
+}
+
+/// Whether standalone partial indentation is suppressed.
+pub fn Registry.prevent_indent(r: Registry) -> bool {
+    r.prevent_indent
+}
+
+/// Enable or disable Mustache-style upward recursive path lookup for simple variable names.
+pub fn Registry.set_recursive_lookup(mut r: Registry, enabled: bool) {
+    r.recursive_lookup = enabled
+}
+
+/// Whether upward recursive lookup is enabled.
+pub fn Registry.recursive_lookup(r: Registry) -> bool {
+    r.recursive_lookup
+}
+
+/// Enable or disable Mustache section fallback (`{{#field}}...{{/field}}`) for unknown zero-arg blocks.
+pub fn Registry.set_mustache_sections(mut r: Registry, enabled: bool) {
+    r.mustache_sections = enabled
+}
+
+/// Whether Mustache section fallback is enabled.
+pub fn Registry.mustache_sections(r: Registry) -> bool {
+    r.mustache_sections
+}
+
+/// Configure the escaping mode used for double-mustache `{{expr}}` tags (`EscapeMode.Html` or `EscapeMode.NoEscape`).
+pub fn Registry.set_escape_mode(mut r: Registry, mode: EscapeMode) {
+    r.escape_mode = mode
+}
+
+/// Return the active `EscapeMode`.
+pub fn Registry.escape_mode(r: Registry) -> EscapeMode {
+    r.escape_mode
+}
+
+/// Set the maximum nesting/recursion depth allowed for partials, blocks, and subexpressions.
+pub fn Registry.set_max_recursion_depth(mut r: Registry, depth: u64) {
+    r.max_recursion_depth = depth
+}
+
+/// Return the maximum recursion depth.
+pub fn Registry.max_recursion_depth(r: Registry) -> u64 {
+    r.max_recursion_depth
+}
+
+/// Compile and register a named template in `r`.
+pub fn Registry.register_template_string(mut r: Registry, name: str, source: str) fails { Error } {
+    let opts = CompileOptions { prevent_indent: r.prevent_indent, is_partial: false }
+    let ast: TemplateAst = compile_template(source, .Some(name.clone()), opts)?
+    r.templates.insert(name.clone(), move ast)
+    if r.dev_mode {
+        r.sources.insert(name.clone(), source.clone())
+        r.partial_flags.insert(name.clone(), false)
+    }
+}
+
+/// Compile and register a named partial in `r` (sets `is_partial: true` for EOF standalone whitespace rules).
+pub fn Registry.register_partial(mut r: Registry, name: str, source: str) fails { Error } {
+    let opts = CompileOptions { prevent_indent: r.prevent_indent, is_partial: true }
+    let ast: TemplateAst = compile_template(source, .Some(name.clone()), opts)?
+    r.templates.insert(name.clone(), move ast)
+    if r.dev_mode {
+        r.sources.insert(name.clone(), source.clone())
+        r.partial_flags.insert(name.clone(), true)
+    }
+}
+
+/// Register a pre-compiled `TemplateAst` under `name`.
+pub fn Registry.register_template(mut r: Registry, name: str, move tpl: TemplateAst) {
+    let named: TemplateAst = TemplateAst {
+        name: .Some(name.clone()),
+        elements: move tpl.elements,
+        lines: move tpl.lines,
+        cols: move tpl.cols,
+        estimated_cap: tpl.estimated_cap,
+    }
+    r.templates.insert(name.clone(), move named)
+}
+
+/// Remove a registered template or partial by `name`. Returns `true` if it existed.
+pub fn Registry.unregister_template(mut r: Registry, name: str) -> bool {
+    let _ = r.sources.remove(name)
+    let _ = r.partial_flags.remove(name)
+    r.templates.remove(name) is .Some(_)
+}
+
+/// Remove all registered templates and partials from `r`.
+pub fn Registry.clear_templates(mut r: Registry) {
+    r.templates = std.SecureMap.with_key<str, TemplateAst>(default_sip_key())
+    r.sources = std.SecureMap.with_key<str, str>(default_sip_key())
+    r.partial_flags = std.SecureMap.with_key<str, bool>(default_sip_key())
+}
+
+/// True iff a template or partial named `name` is registered in `r`.
+pub fn Registry.has_template(r: Registry, name: str) -> bool {
+    r.templates.contains_str(name)
+}
+
+/// Borrow the compiled `TemplateAst` of `name` without cloning.
+pub fn Registry.get_template_view(r: Registry, name: str) -> Option<view TemplateAst> {
+    r.templates.get_view_str(name)
+}
+
+/// Number of templates and partials currently registered in `r`.
+pub fn Registry.template_count(r: Registry) -> u64 {
+    r.templates.len()
+}
+
+// ============================================================================
+// Rendering APIs (Zero-Copy AST & Context Borrowing)
+// ============================================================================
+
+/// Render a registered template by `name` into `out`, resolving custom helpers through `HelperProvider`.
+pub fn Registry.render_into_with_helpers(
+    r: Registry,
+    name: str,
+    ctx: Value,
+    mut out: std.text.Builder,
+) needs { HelperProvider } fails { Error } {
+    if r.dev_mode {
+        if r.sources.get_view_str(name) is .Some(src) {
+            let is_p: bool = match r.partial_flags.get_cloned_str(name) {
+                .Some(b) => b,
+                .None => false,
+            }
+            let opts = CompileOptions { prevent_indent: r.prevent_indent, is_partial: is_p }
+            let fresh: TemplateAst = compile_template(src, .Some(name.clone()), opts)?
+            let st: EvalState = new_eval_state(r)
+            eval_template_ast(mut st, fresh, ctx, r, mut out)?
+            return
+        }
+    }
+    match r.templates.get_view_str(name) {
+        .Some(ast) => {
+            let st: EvalState = new_eval_state(r)
+            eval_template_ast(mut st, ast, ctx, r, mut out)?
+        },
+        .None => fail Error.new(.TemplateNotFound, "template \"$name\" not found"),
+    }
+}
+
+/// Render a registered template by `name` into `out` using built-in helpers only.
+pub fn Registry.render_into(r: Registry, name: str, ctx: Value, mut out: std.text.Builder) fails { Error } {
+    provide { HelperProvider.Empty } {
+        r.render_into_with_helpers(name, ctx, mut out)?
+    }
+}
+
+/// Render a registered template by `name` using custom helpers from `HelperProvider`.
+pub fn Registry.render_with_helpers(r: Registry, name: str, ctx: Value) -> str needs { HelperProvider } fails { Error } {
+    let init_cap: u64 = match r.templates.get_view_str(name) {
+        .Some(ast) => ast.estimated_cap,
+        .None => fail Error.new(.TemplateNotFound, "template \"$name\" not found"),
+    }
+    let out = std.text.Builder.with_capacity(init_cap)
+    r.render_into_with_helpers(name, ctx, mut out)?
+    out.finish()
+}
+
+/// Render a registered template by `name` with `ctx` (zero-copy AST & context borrowing).
+pub fn Registry.render(r: Registry, name: str, ctx: Value) -> str fails { Error } {
+    provide { HelperProvider.Empty } {
+        r.render_with_helpers(name, ctx)?
+    }
+}
+
+/// Compile and immediately render an ad-hoc template string `source` with `HelperProvider`.
+pub fn Registry.render_template_with_helpers(
+    r: Registry,
+    source: str,
+    ctx: Value,
+) -> str needs { HelperProvider } fails { Error } {
+    let opts = CompileOptions { prevent_indent: r.prevent_indent, is_partial: false }
+    let ast: TemplateAst = compile_template(source, .None, opts)?
+    let out = std.text.Builder.with_capacity(ast.estimated_cap)
+    let st: EvalState = new_eval_state(r)
+    eval_template_ast(mut st, ast, ctx, r, mut out)?
+    out.finish()
+}
+
+/// Compile and immediately render an ad-hoc template string `source` with `ctx`.
+pub fn Registry.render_template(r: Registry, source: str, ctx: Value) -> str fails { Error } {
+    provide { HelperProvider.Empty } {
+        r.render_template_with_helpers(source, ctx)?
+    }
+}
+
+/// Parse `json_src` directly into `Value` and render registered template `name` with `HelperProvider`.
+pub fn Registry.render_json_with_helpers(
+    r: Registry,
+    name: str,
+    json_src: str,
+) -> str needs { HelperProvider } fails { Error } {
+    let ctx: Value = Value.parse_json(json_src)?
+    r.render_with_helpers(name, ctx)?
+}
+
+/// Parse `json_src` directly into `Value` and render registered template `name`.
+pub fn Registry.render_json(r: Registry, name: str, json_src: str) -> str fails { Error } {
+    let ctx: Value = Value.parse_json(json_src)?
+    r.render(name, ctx)?
+}
+
+/// Parse `json_src` directly into `Value` and render ad-hoc template `source` with `HelperProvider`.
+pub fn Registry.render_template_json_with_helpers(
+    r: Registry,
+    source: str,
+    json_src: str,
+) -> str needs { HelperProvider } fails { Error } {
+    let ctx: Value = Value.parse_json(json_src)?
+    r.render_template_with_helpers(source, ctx)?
+}
+
+/// Parse `json_src` directly into `Value` and render ad-hoc template `source`.
+pub fn Registry.render_template_json(r: Registry, source: str, json_src: str) -> str fails { Error } {
+    let ctx: Value = Value.parse_json(json_src)?
+    r.render_template(source, ctx)?
+}
+
+// ============================================================================
+// Top-Level Convenience Functions
+// ============================================================================
+
+/// Compile an unnamed template string with default options.
+pub fn compile(source: str) -> TemplateAst fails { Error } {
+    compile_template(source, .None, CompileOptions {})?
+}
+
+/// Compile a named template string with default options.
+pub fn compile_named(name: str, source: str) -> TemplateAst fails { Error } {
+    compile_template(source, .Some(name.clone()), CompileOptions {})?
+}
+
+/// Compile a named partial template string (`is_partial: true`).
+pub fn compile_partial(name: str, source: str) -> TemplateAst fails { Error } {
+    compile_template(source, .Some(name.clone()), CompileOptions { prevent_indent: false, is_partial: true })?
+}
+
+/// One-shot render of `source` against `ctx` with default Handlebars settings.
+pub fn render_template(source: str, ctx: Value) -> str fails { Error } {
+    let r = Registry.new()
+    r.render_template(source, ctx)?
+}
+
+/// One-shot render of `source` against raw JSON string `json_src` with default settings.
+pub fn render_template_json(source: str, json_src: str) -> str fails { Error } {
+    let r = Registry.new()
+    r.render_template_json(source, json_src)?
+}

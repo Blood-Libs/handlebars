@@ -1,0 +1,353 @@
+/// Tests for whitespace control, standalone stripping, escape sequences, literal references,
+/// Mustache sections/inverted sections, error handling, and `std.Tape` property tests.
+namespace handlebars
+
+test "raw block preserves content whitespace (tests/whitespace.rs)" {
+    let hbs = Registry.new()
+    assert hbs.render_template("A{{{{raw}}}}  x  {{{{/raw}}}}B", .Null)? == "A  x  B"
+    assert hbs.render_template("a\n  {{{{raw}}}}\n  x\n  {{{{/raw}}}}\nb", .Null)? == "a\n  x\nb"
+    assert hbs.render_template("a\n{{{{raw}}}}\n    x\n{{{{/raw}}}}\nb", .Null)? == "a\n    x\nb"
+    assert hbs.render_template("a\n{{{{raw}}}}\n\n  x\n{{{{/raw}}}}\nb", .Null)? == "a\n\n  x\nb"
+}
+
+test "whitespace elision forms including {~{ }~} and {{~{ }~}}" {
+    let hbs = Registry.new()
+    assert hbs.render_template_json("  {{~ foo ~}}  ", "{\"foo\":\"bar\"}")? == "bar"
+    assert hbs.render_template_json("  {~{ foo }~}  ", "{\"foo\":\"bar\"}")? == "bar"
+    assert hbs.render_template_json("  {{{~ foo ~}}}  ", "{\"foo\":\"<bar/>\"}")? == "<bar/>"
+    assert hbs.render_template_json("  {{~ {foo} ~}}  ", "{\"foo\":\"<bar/>\"}")? == "<bar/>"
+    assert hbs.render_template_json("  {{~{foo}~}}  ", "{\"foo\":\"<bar/>\"}")? == "<bar/>"
+
+    let r = Registry.new()
+    r.register_partial("system", "system: {{~{system}~}}")?
+    assert r.render_template("{{>system system=\"hello\" prompt=\" world\"}}", .Null)? == "system:hello"
+}
+
+test "partial indentation with nested ifs, empty partials, and multiline dynamic content" {
+    let hbs = Registry.new()
+
+    // test_indent_after_if
+    let t1: str = "\n{{#*inline \"partial\"}}\n<div>\n    {{#if foo}}\n    foobar\n    {{/if}}\n</div>\n{{/inline}}\n<div>\n    {{>partial}}\n</div>\n"
+    let e1: str = "\n<div>\n    <div>\n        foobar\n    </div>\n</div>\n"
+    assert hbs.render_template_json(t1, "{\"foo\":true}")? == e1
+
+    // test_partial_inside_if
+    let t2: str = "\n{{#*inline \"nested_partial\"}}\n<div>\n    foobar\n</div>\n{{/inline}}\n{{#*inline \"partial\"}}\n<div>\n    {{#if foo}}\n    {{> nested_partial}}\n    {{/if}}\n</div>\n{{/inline}}\n<div>\n    {{>partial}}\n</div>\n"
+    let e2: str = "\n<div>\n    <div>\n        <div>\n            foobar\n        </div>\n    </div>\n</div>\n"
+    assert hbs.render_template_json(t2, "{\"foo\":true}")? == e2
+
+    // test_empty_partial
+    let t3: str = "\n{{#*inline \"empty_partial\"}}{{/inline}}\n<div>\n    {{> empty_partial}}\n</div>\n"
+    assert hbs.render_template(t3, .Null)? == "\n\n<div>\n</div>\n"
+
+    // test_partial_pasting_empty_dynamic_content
+    let t4: str = "\n{{#*inline \"empty_partial\"}}{{input}}{{/inline}}\n<div>\n    {{> empty_partial}}\n</div>\n"
+    assert hbs.render_template_json(t4, "{\"input\":\"\"}")? == "\n\n<div>\n</div>\n"
+
+    // test_partial_pasting_dynamic_content_with_newlines
+    let t5: str = "\n{{#*inline \"dynamic_partial\"}}{{input}}{{/inline}}\n<div>\n    {{> dynamic_partial}}\n</div>\n"
+    assert hbs.render_template_json(t5, "{\"input\":\"foo\\nbar\\nbaz\"}")? == "\n\n<div>\n    foo\n    bar\n    baz</div>\n"
+
+    // test_indent_on_consecutive_dynamic_contents
+    let t6: str = "\n{{#*inline \"dynamic_partial\"}}{{a}}{{b}}{{c}}{{/inline}}\n<div>\n    {{> dynamic_partial}}\n</div>\n"
+    assert hbs.render_template_json(t6, "{\"a\":\"foo\\n\",\"b\":\"bar\",\"c\":\"baz\\n\"}")? == "\n\n<div>\n    foo\n    barbaz\n</div>\n"
+
+    // test_empty_inline_partials_and_helpers_retain_indent_directive
+    let t7: str = "\n{{~#*inline \"empty_partial\"}}{{/inline}}\n\n{{~#*inline \"indented_partial\"}}\n{{>empty_partial}}{{#if true}}{{>empty_partial}}{{/if}}foo\n{{/inline}}\n    {{>indented_partial}}\n"
+    assert hbs.render_template(t7, .Null)? == "    foo\n"
+
+    // test_indent_directive_propagated_but_not_restored_if_content_was_written
+    let t8: str = "\n{{~#*inline \"indented_partial\"}}\n{{#if true}}{{/if}}{{#if true}}foo{{/if}}foo\n{{/inline}}\n    {{>indented_partial}}\n"
+    assert hbs.render_template(t8, .Null)? == "    foofoo\n"
+
+    // test_missing_newline_before_block_helper
+    let t9: str = "\n{{~#*inline \"dynamic_partial\"}}{{content}}{{/inline}}\n\n{{~#*inline \"helper_in_partial\"}}\n{{#if true}}\nfoo\n{{/if}}\n{{/inline}}\n\n{{~#*inline \"wrapper_partial\"}}\n{{>dynamic_partial}}\n{{>helper_in_partial}}\n{{/inline}}\n\n    {{>wrapper_partial}}\n"
+    assert hbs.render_template_json(t9, "{\"content\":\"foo\"}")? == "\n    foofoo\n"
+
+    // test_missing_newline_before_nested_partial
+    let t10: str = "\n{{~#*inline \"dynamic_partial\"}}{{content}}{{/inline}}\n\n{{~#*inline \"nested_partial\"}}\nfoo\n{{/inline}}\n\n{{~#*inline \"wrapper_partial\"}}\n{{>dynamic_partial}}\n{{>nested_partial}}\n{{/inline}}\n\n    {{>wrapper_partial}}\n"
+    assert hbs.render_template_json(t10, "{\"content\":\"foo\"}")? == "\n    foofoo\n"
+}
+
+test "Path.parse standalone paths and error reporting" {
+    let p1: Path = Path.parse("a.b/c")?
+    assert p1.raw() == "a.b/c"
+    let p2: Path = Path.parse("@root.user.[full name]")?
+    assert p2.raw() == "@root.user.[full name]"
+    let p3: Path = Path.parse("@../index")?
+    assert p3 is .Local { level: 1u64, name: "index", .. }
+    let p4: Path = Path.parse("../../@key")?
+    assert p4 is .Local { level: 2u64, name: "key", .. }
+    let p5: Path = Path.parse(".")?
+    assert p5 is .Relative { has_explicit_this: true, .. }
+    let bad: Result<Path, Error> = try { Path.parse("[unclosed")? }
+    assert bad is .Err(Error { kind: .InvalidJsonPath, .. })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_escape_check(mut b: std.text.Builder, clean: str, dirty: str) {
+    push_html_escaped(mut b, clean)
+    push_html_escaped(mut b, dirty)
+}
+
+test "zero-alloc HTML escape fast path and large list render" {
+    let b = std.text.Builder.with_capacity(256u64)
+    zero_alloc_escape_check(mut b, "hello clean ascii world 12345", "<script>a & \"b\" = 'c'</script>")
+    assert b.finish() == "hello clean ascii world 12345&lt;script&gt;a &amp; &quot;b&quot; &#x3D; &#x27;c&#x27;&lt;/script&gt;"
+
+    // Render 200 structured items using pre-compiled AST without cloning context
+    let r = Registry.new()
+    r.register_template_string("rows", "{{#each rows}}<li>{{@index}}:{{name}}={{score}}</li>{{/each}}")?
+    let rows: Vec<Value> = Vec.with_capacity<Value>(200u64)
+    let i: u64 = 0u64
+    while i < 200u64 {
+        let item = Value.object()
+        item.set("name", .String("u$i"))
+        item.set("score", .Int((i * 3u64).to_i64()))
+        rows.push(item.build())
+        i += 1u64
+    }
+    let root = Value.object()
+    root.set("rows", .Array(move rows))
+    let ctx: Value = root.build()
+    let out: str = r.render("rows", ctx)?
+    assert out.starts_with("<li>0:u0=0</li><li>1:u1=3</li>")
+    assert out.ends_with("<li>199:u199=597</li>")
+}
+
+test "standalone tags at EOF, #766 else-if tildes, and comment whitespace control" {
+    let hbs = Registry.new()
+
+    // #611 tag before EOF becomes standalone in full template
+    let in1: str = "<ul>\n  {{#each a}}\n    {{!-- comment --}}\n    <li>{{this}}</li>\n  {{/each}}"
+    assert hbs.render_template_json(in1, "{\"a\":[1,2,3]}")? == "<ul>\n    <li>1</li>\n    <li>2</li>\n    <li>3</li>\n"
+
+    let in2: str = "<ul>\n  {{#each a}}\n    {{!-- comment --}}\n    <li>{{this}}</li>\n  {{/each}}abc"
+    assert hbs.render_template_json(in2, "{\"a\":[1,2,3]}")? == "<ul>\n    <li>1</li>\n      <li>2</li>\n      <li>3</li>\n  abc"
+
+    assert hbs.render_template("a\n{{!-- comment --}}  ", .Null)? == "a\n"
+    assert hbs.render_template("{{! comment }}\t", .Null)? == ""
+    assert hbs.render_template_json("a\n{{#if t}}\nb\n  {{/if}}  ", "{\"t\":true}")? == "a\nb\n"
+    assert hbs.render_template_json("{{#each l}}\n{{this}}\n{{/each}} ", "{\"l\":[1,2]}")? == "1\n2\n"
+
+    // Partial EOF does not strip trailing spaces
+    let in_p: str = "{{#*inline \"partial\"}}\n<ul>\n  {{#each a}}\n    <li>{{this}}</li>\n  {{/each}}{{/inline}}\n{{> partial}}"
+    assert hbs.render_template_json(in_p, "{\"a\":[1,2,3]}")? == "\n<ul>\n    <li>1</li>\n      <li>2</li>\n      <li>3</li>\n  "
+
+    // Issue #766: `{{~else if ...~}}`
+    assert hbs.render_template_json("{{#if x}}\nA\n   {{~else if y}}\nB\n{{/if}}", "{\"x\":false,\"y\":true}")? == "B\n"
+    assert hbs.render_template_json("{{#if x}}\nA\n{{else if y ~}}   \nB\n{{/if}}", "{\"x\":false,\"y\":true}")? == "B\n"
+    assert hbs.render_template_json("{{#if x}}\nA\n   {{~else if y~}}   \nB\n{{/if}}", "{\"x\":false,\"y\":true}")? == "B\n"
+    assert hbs.render_template_json("{{#if x}}\nA\n   {{~else if y}}\nB\n{{else}}\nC\n{{/if}}", "{\"x\":false,\"y\":false}")? == "C\n"
+
+    // Comment whitespace control
+    assert hbs.render_template_json("a {{~! comment ~}} b", "{\"foo\":\"bar\"}")? == "ab"
+    assert hbs.render_template_json("a {{~! comment }} b", "{\"foo\":\"bar\"}")? == "a b"
+    assert hbs.render_template_json("a {{! comment ~}} b", "{\"foo\":\"bar\"}")? == "a b"
+    assert hbs.render_template_json("a {{~!-- comment --~}} b", "{\"foo\":\"bar\"}")? == "ab"
+    assert hbs.render_template_json("a {{~!-- }} --}} b", "{\"foo\":\"bar\"}")? == "a b"
+    assert hbs.render_template_json("<ul>\n  {{!-- items --~}}\n  <li>x</li>\n</ul>", "{\"foo\":\"bar\"}")? == "<ul>\n<li>x</li>\n</ul>"
+    assert hbs.render_template_json("{{foo~}}{{! comment }}  b", "{\"foo\":\"bar\"}")? == "bar  b"
+}
+
+test "backslash escaping, no_escape mode, and literal field references" {
+    let hbs = Registry.new()
+    // test_escape_216
+    assert hbs.render_template_json(
+        r"\\\\ {{FOO}} {{BAR}} {{FOO}}{{BAR}} {{FOO}}#{{BAR}} {{FOO}}//{{BAR}} {{FOO}}\\{{FOO}} {{FOO}}\\\\{{FOO}}\\\{{FOO}} \\\{{FOO}} \{{FOO}} \{{FOO}}",
+        "{\"FOO\":\"foo\",\"BAR\":\"bar\"}",
+    )? == r"\\\\ foo bar foobar foo#bar foo//bar foo\foo foo\\\foo\\foo \\foo {{FOO}} {{FOO}}"
+
+    // NoEscape mode (test_string_whitespace_467)
+    let noesc = Registry.new()
+    noesc.set_escape_mode(.NoEscape)
+    assert noesc.render_template_json(
+        "{{#each synonyms}}\n    {{this.name}} => '{{this.sym}}',\n    {{/each}}\n",
+        "{\"synonyms\":[{\"name\":\"lt\",\"sym\":\"<\"}]}",
+    )? == "    lt => '<',\n"
+
+    // Quoted & bracketed literal field references (tests/literal_references.rs)
+    assert hbs.render_template_json("Goodbye {{[foo bar]}} world!", "{\"foo bar\":\"beautiful\"}")? == "Goodbye beautiful world!"
+    assert hbs.render_template_json("Goodbye {{\"foo bar\"}} world!", "{\"foo bar\":\"beautiful\"}")? == "Goodbye beautiful world!"
+    assert hbs.render_template_json("Goodbye {{'foo bar'}} world!", "{\"foo bar\":\"beautiful\"}")? == "Goodbye beautiful world!"
+    assert hbs.render_template_json("Goodbye {{\"foo[bar\"}} world!", "{\"foo[bar\":\"beautiful\"}")? == "Goodbye beautiful world!"
+    assert hbs.render_template_json("Goodbye {{\"foo'bar\"}} world!", "{\"foo'bar\":\"beautiful\"}")? == "Goodbye beautiful world!"
+    assert hbs.render_template_json("Goodbye {{'foo\"bar'}} world!", "{\"foo\\\"bar\":\"beautiful\"}")? == "Goodbye beautiful world!"
+    assert hbs.render_template_json("Goodbye {{\"foo\\\"bar\"}} world!", "{\"foo\\\"bar\":\"beautiful\"}")? == "Goodbye beautiful world!"
+    assert hbs.render_template_json("Goodbye {{'foo\\'bar'}} world!", "{\"foo'bar\":\"beautiful\"}")? == "Goodbye beautiful world!"
+    assert hbs.render_template_json("Goodbye {{\"foo/bar\"}} world!", "{\"foo/bar\":\"beautiful\"}")? == "Goodbye beautiful world!"
+    assert hbs.render_template_json("Goodbye {{\"foo.bar\"}} world!", "{\"foo.bar\":\"beautiful\"}")? == "Goodbye beautiful world!"
+    assert hbs.render_template_json("Goodbye {{{\"foo bar\"}}} world!", "{\"foo bar\":\"<beautiful>\"}")? == "Goodbye <beautiful> world!"
+    assert hbs.render_template_json("Goodbye {{&\"foo bar\"}} world!", "{\"foo bar\":\"<beautiful>\"}")? == "Goodbye <beautiful> world!"
+    assert hbs.render_template_json("{{[\\0]}}", "{\"\\\\0\":\"456\"}")? == "456"
+}
+
+test "mustache spec sections, inverted sections, implicit iterator, and comments" {
+    let hbs = Registry.new()
+    // Boolean section
+    assert hbs.render_template_json("{{#boolean}}Shown.{{/boolean}}", "{\"boolean\":true}")? == "Shown."
+    assert hbs.render_template_json("{{#boolean}}Shown.{{/boolean}}", "{\"boolean\":false}")? == ""
+
+    // Inverted section `{{^section}}...{{/section}}`
+    assert hbs.render_template_json("{{^boolean}}Shown.{{/boolean}}", "{\"boolean\":false}")? == "Shown."
+    assert hbs.render_template_json("{{^boolean}}Shown.{{/boolean}}", "{\"boolean\":true}")? == ""
+    assert hbs.render_template_json("{{^missing}}Fallback{{/missing}}", "{}")? == "Fallback"
+    assert hbs.render_template_json("{{^items}}No items{{/items}}", "{\"items\":[]}")? == "No items"
+    assert hbs.render_template_json("{{^items}}No items{{/items}}", "{\"items\":[1]}")? == ""
+
+    // Object context section
+    assert hbs.render_template_json("{{#context}}Hi {{name}}.{{/context}}", "{\"context\":{\"name\":\"Joe\"}}")? == "Hi Joe."
+
+    // List section with Mustache implicit iterator `{{.}}`
+    assert hbs.render_template_json("{{#list}}({{.}}){{/list}}", "{\"list\":[1,2,3]}")? == "(1)(2)(3)"
+    assert hbs.render_template_json("{{#repos}}<b>{{name}}</b>{{/repos}}", "{\"repos\":[{\"name\":\"resque\"},{\"name\":\"hub\"}]}")? == "<b>resque</b><b>hub</b>"
+
+    // Dotted section path
+    assert hbs.render_template_json("{{#a.b.c}}Here{{/a.b.c}}", "{\"a\":{\"b\":{\"c\":true}}}")? == "Here"
+
+    // Disabling mustache_sections rejects unknown bare block helpers
+    let strict_blocks = Registry.new()
+    strict_blocks.set_mustache_sections(false)
+    let err: Result<str, Error> = try { strict_blocks.render_template("{{#dumb}}x{{/dumb}}", .Null)? }
+    assert err is .Err(Error { kind: .HelperNotFound, .. })
+}
+
+test "syntax and compile error diagnostics" {
+    let e1: Result<TemplateAst, Error> = try { compile("{{#if a}}unclosed")? }
+    assert e1 is .Err(Error { kind: .UnclosedTag, .. })
+
+    let e2: Result<TemplateAst, Error> = try { compile("{{#if a}}ok{{/unless}}")? }
+    assert e2 is .Err(Error { kind: .MismatchingClosedHelper, .. })
+
+    let e3: Result<TemplateAst, Error> = try { compile("{{!-- unclosed comment")? }
+    assert e3 is .Err(Error { kind: .UnclosedTag, .. })
+
+    let e4: Result<TemplateAst, Error> = try { compile("{{unclosed")? }
+    assert e4 is .Err(Error { kind: .UnclosedTag, .. })
+
+    let e5: Result<TemplateAst, Error> = try { compile("{{/orphan}}")? }
+    assert e5 is .Err(Error { kind: .MismatchingClosedHelper, .. })
+
+    let e6: Result<TemplateAst, Error> = try { compile("{{{{raw}}}}text{{{{/other}}}}")? }
+    assert e6 is .Err(Error { kind: .MismatchingClosedHelper, .. })
+}
+
+// ============================================================================
+// Property Tests with `std.Tape`
+// ============================================================================
+
+priv fn draw_ascii_from(mut t: std.Tape, alphabet: str, max_len: u64) -> str {
+    let ab: [u8] = alphabet
+    let alen: u64 = ab.len()
+    let len: u64 = t.pick(max_len + 1u64)
+    let b = std.text.Builder.with_capacity(len)
+    let i: u64 = 0u64
+    while i < len {
+        let idx: u64 = t.pick(alen)
+        let ch: u8 = ab[idx]
+        if ch < 128u8 {
+            b.push_byte(ch)
+        }
+        i += 1u64
+    }
+    b.finish()
+}
+
+test "prop: plain text without braces or backslash renders identically" (seed: u64, mut t: std.Tape) {
+    let s: str = draw_ascii_from(mut t, "abcXYZ0123456789 \n\t!@#$%^&*()_+-=<>/?;:,.'\"", 48u64)
+    let out: str = render_template(s, .Null)?
+    assert out == s
+}
+
+test "prop: html escape removes raw special bytes and triple mustache preserves exact string" (seed: u64, mut t: std.Tape) {
+    let payload: str = draw_ascii_from(mut t, "abc<>\"'&`= \n/xyz012", 40u64)
+    let obj = Value.object()
+    obj.set("x", .String(payload.clone()))
+    let ctx: Value = obj.build()
+
+    // Triple mustache and ampersand return verbatim payload
+    assert render_template("{{{x}}}", ctx)? == payload
+    assert render_template("{{& x}}", ctx)? == payload
+
+    // Double mustache escapes every raw `<`, `>`, `"`, `'`, `` ` ``, `=`
+    let esc: str = render_template("{{x}}", ctx)?
+    let eb: [u8] = esc
+    for b in eb {
+        assert b != '<'
+        assert b != '>'
+        assert b != '"'
+        assert b != '\''
+        assert b != '`'
+        assert b != '='
+    }
+}
+
+test "prop: Value JSON encode/decode round-trip" (seed: u64, mut t: std.Tape) {
+    let obj = Value.object()
+    let count: u64 = t.pick(6u64)
+    let i: u64 = 0u64
+    while i < count {
+        let k: str = "k_${i}"
+        let kind: u64 = t.pick(5u64)
+        if kind == 0u64 {
+            obj.set(k, .Null)
+        } else if kind == 1u64 {
+            obj.set(k, .Bool(t.pick(2u64) == 1u64))
+        } else if kind == 2u64 {
+            let mag: i64 = t.pick(10000u64).to_i64()
+            let neg: bool = t.pick(2u64) == 1u64
+            obj.set(k, .Int(if neg { -mag } else { mag }))
+        } else if kind == 3u64 {
+            let s: str = draw_ascii_from(mut t, "abc\"\\\n\t<>012", 16u64)
+            obj.set(k, .String(move s))
+        } else {
+            let arr: Vec<Value> = []
+            let alen: u64 = t.pick(4u64)
+            let j: u64 = 0u64
+            while j < alen {
+                arr.push(.Int(t.pick(100u64).to_i64()))
+                j += 1u64
+            }
+            obj.set(k, .Array(move arr))
+        }
+        i += 1u64
+    }
+    let v: Value = obj.build()
+    let json_txt: str = v.to_json_str()
+    let decoded: Value = Value.parse_json(json_txt)?
+    assert decoded == v
+}
+
+test "prop: each preserves exact order and indices for generated arrays" (seed: u64, mut t: std.Tape) {
+    let n: u64 = t.pick(12u64)
+    let arr: Vec<Value> = Vec.with_capacity<Value>(n)
+    let expected = std.text.Builder.with_capacity(n * 8u64)
+    let i: u64 = 0u64
+    while i < n {
+        let val: i64 = t.pick(1000u64).to_i64()
+        arr.push(.Int(val))
+        expected.push_byte('[')
+        expected.push_u64(i)
+        expected.push_byte(':')
+        expected.push_i64(val)
+        expected.push_byte(']')
+        i += 1u64
+    }
+    let obj = Value.object()
+    obj.set("items", .Array(move arr))
+    let got: str = render_template("{{#each items}}[{{@index}}:{{this}}]{{/each}}", obj.build())?
+    assert got == expected.finish()
+}
+
+test "prop: parser never traps on arbitrary mustache-heavy fuzz strings" (seed: u64, mut t: std.Tape) {
+    let fuzz: str = draw_ascii_from(mut t, "{}~#/^!->*(\"')[].= \\a1\n", 48u64)
+    let compiled: Result<TemplateAst, Error> = try { compile(fuzz)? }
+    match compiled {
+        .Ok(ast) => {
+            let r = Registry.new()
+            r.register_template("f", move ast)
+            let _: Result<str, Error> = try { r.render("f", .Null)? }
+        },
+        .Err(_) => {},
+    }
+}

@@ -1,0 +1,185 @@
+/// Compiled Handlebars & Mustache AST types.
+namespace handlebars
+
+/// Single navigation step inside a relative JSON path (`@root`, `..`, or named key/index).
+@derive(Eq)
+pub enum PathSeg {
+    Root
+    Up
+    Named(str)
+}
+
+/// Parsed Handlebars path expression: either a relative/root path (`a.b`, `../x`, `@root.y`, `this`)
+/// or a block-local data variable (`@index`, `@key`, `@first`, `@last`, `@level`, `@../index`).
+@derive(Eq)
+pub enum Path {
+    Relative {
+        segs: Vec<PathSeg>
+        raw: str
+        has_explicit_this: bool = false
+    }
+    Local {
+        level: u64
+        name: str
+        raw: str
+    }
+}
+
+/// Return the raw source spelling of `p`.
+pub fn Path.raw(p: Path) -> view str {
+    match p {
+        .Relative { raw, .. } => raw,
+        .Local { raw, .. } => raw,
+    }
+}
+
+/// Return the canonical identifier name for `p` (unbracketing single `[name]` segments).
+pub fn Path.as_name(p: Path) -> view str {
+    match p {
+        .Relative { segs, raw, .. } => {
+            if segs.len() == 1u64 {
+                if segs[0u64] is .Named(inner) {
+                    let rn: u64 = raw.len()
+                    if rn >= 2u64 && raw.byte(0u64) == '[' && raw.byte(rn - 1u64) == ']' {
+                        return inner
+                    }
+                }
+            }
+            raw
+        },
+        .Local { raw, .. } => raw,
+    }
+}
+
+/// Block parameter declaration (`as |val|` or `as |val key|`).
+@derive(Eq)
+pub enum BlockParam {
+    Single(str)
+    Pair { first: str, second: str }
+}
+
+/// Named hash argument `key=param` inside a helper, subexpression, decorator, or partial tag.
+@derive(Eq)
+pub struct HashParam {
+    pub key: str
+    pub value: Param
+}
+
+/// Nested subexpression `(helper args... hash...)`.
+@derive(Eq)
+pub struct Subexpression {
+    pub name: Param
+    pub params: Vec<Param>
+    pub hash: Vec<HashParam>
+}
+
+/// Parameter expression: bare helper name, JSON path, literal `Value`, or nested subexpression.
+@derive(Eq)
+pub enum Param {
+    Name(str)
+    Path(Path)
+    Literal(Value)
+    Subexpression(Box<Subexpression>)
+}
+
+/// Return the static helper/decorator/partial name of `p`, if statically known.
+pub fn Param.as_name(p: Param) -> Option<view str> {
+    match p {
+        .Name(n) => .Some(n),
+        .Path(.Relative { segs, raw, .. }) => {
+            if segs.len() == 1u64 {
+                if segs[0u64] is .Named(inner) {
+                    let rn: u64 = raw.len()
+                    if rn >= 2u64 && raw.byte(0u64) == '[' && raw.byte(rn - 1u64) == ']' {
+                        return .Some(inner)
+                    }
+                }
+            }
+            .Some(raw)
+        },
+        .Path(.Local { raw, .. }) => .Some(raw),
+        .Literal(_) | .Subexpression(_) => .None,
+    }
+}
+
+/// Helper invocation node for `{{expr}}`, `{{{raw}}}`, `{{#block}}...{{/block}}`, and `{{^inv}}...{{/inv}}`.
+@derive(Eq)
+pub struct HelperCallNode {
+    pub name: Param
+    pub params: Vec<Param>
+    pub hash: Vec<HashParam>
+    pub block_param: Option<BlockParam> = .None
+    pub template: Option<TemplateAst> = .None
+    pub inverse: Option<TemplateAst> = .None
+    pub is_block: bool = false
+    pub is_inverted_section: bool = false
+    pub indent_before_write: bool = false
+}
+
+/// True when `h` is a bare single-name expression (`{{foo}}`) with no params, hash, or block.
+pub fn HelperCallNode.is_name_only(h: HelperCallNode) -> bool {
+    !h.is_block && h.params.is_empty() && h.hash.is_empty()
+}
+
+/// Decorator or partial node (`{{> partial}}`, `{{#> partial}}...{{/partial}}`, `{{#*inline "n"}}...{{/inline}}`).
+@derive(Eq)
+pub struct DecoratorNode {
+    pub name: Param
+    pub params: Vec<Param>
+    pub hash: Vec<HashParam>
+    pub template: Option<TemplateAst> = .None
+    pub indent: Option<str> = .None
+    pub indent_before_write: bool = false
+}
+
+/// Single AST element inside a compiled `TemplateAst`.
+@derive(Eq)
+pub enum TemplateElement {
+    RawString(str)
+    Expression(Box<HelperCallNode>)
+    HtmlExpression(Box<HelperCallNode>)
+    HelperBlock(Box<HelperCallNode>)
+    DecoratorExpression(Box<DecoratorNode>)
+    DecoratorBlock(Box<DecoratorNode>)
+    PartialExpression(Box<DecoratorNode>)
+    PartialBlock(Box<DecoratorNode>)
+    Comment(str)
+}
+
+/// Compiled Handlebars template AST ready for zero-copy repeated rendering.
+@derive(Eq)
+pub struct TemplateAst {
+    pub name: Option<str> = .None
+    pub elements: Vec<TemplateElement> = []
+    pub lines: Vec<u32> = []
+    pub cols: Vec<u32> = []
+    pub estimated_cap: u64 = 0u64
+}
+
+/// Create an empty `TemplateAst`.
+pub fn TemplateAst.new(name: Option<str>) -> TemplateAst {
+    TemplateAst {
+        name: match name {
+            .Some(n) => .Some(n.clone()),
+            .None => .None,
+        },
+        elements: [],
+        lines: [],
+        cols: [],
+        estimated_cap: 0u64,
+    }
+}
+
+/// Append `el` with 1-based `(line, col)` location metadata.
+priv fn template_push_el(mut t: TemplateAst, move el: TemplateElement, line: u32, col: u32) {
+    let add_cap: u64 = match el {
+        .RawString(s) => s.len(),
+        .Expression(_) | .HtmlExpression(_) => 16u64,
+        .HelperBlock(_) | .PartialExpression(_) | .PartialBlock(_) => 64u64,
+        .DecoratorExpression(_) | .DecoratorBlock(_) | .Comment(_) => 0u64,
+    }
+    t.estimated_cap += add_cap
+    t.elements.push(move el)
+    t.lines.push(line)
+    t.cols.push(col)
+}

@@ -1,0 +1,358 @@
+/// Tests for partials, partial blocks, inline partials, dynamic partials, subexpressions,
+/// custom `HelperProvider`, `dev_mode`, `recursive_lookup`, and recursion guards.
+namespace handlebars
+
+priv layer CustomSuiteHelpers: HelperProvider {
+    fn has_helper(name: str) -> bool {
+        name == "x"
+            || name == "y"
+            || name == "myhelper"
+            || name == "format"
+            || name == "echo"
+            || name == "replace"
+            || name == "bold"
+            || name == "times"
+    }
+    fn call_helper(req: HelperCall) -> HelperOutcome fails { Error } {
+        if req.name == "x" {
+            return .Text { text: "two", raw: false }
+        }
+        if req.name == "y" {
+            return .Text { text: "t2", raw: false }
+        }
+        if req.name == "myhelper" {
+            let b = Value.object()
+            b.set("a", .Int(1i64))
+            b.set("b", .Int(2i64))
+            return .Value(b.build())
+        }
+        if req.name == "format" {
+            let s: str = match req.param_value(0u64) {
+                .Some(v) => v.render_str(),
+                .None => "",
+            }
+            return .Text { text: move s, raw: false }
+        }
+        if req.name == "echo" {
+            let out: str = ""
+            let n: u64 = req.params.len()
+            let i: u64 = 0u64
+            while i < n {
+                if i > 0u64 { out.push(", ") }
+                out.push(req.params[i].value.render_str())
+                i += 1u64
+            }
+            return .Text { text: move out, raw: false }
+        }
+        if req.name == "replace" {
+            let input: str = match req.param_value(0u64) { .Some(v) => v.render_str(), .None => "" }
+            if req.params.len() >= 3u64 {
+                let from: str = req.params[1u64].value.render_str()
+                let to: str = req.params[2u64].value.render_str()
+                return .Text { text: input.replace(from, to), raw: false }
+            }
+            return .Text { text: input.replace("\n", "<br/>"), raw: false }
+        }
+        if req.name == "bold" {
+            let tag: str = match req.hash_value("tag") {
+                .Some(.String(s)) => s.clone(),
+                _ => "b",
+            }
+            let _ = req.param(0u64)
+            let _ = req.hash_get("tag")
+            return .RenderBody { prefix: "<$tag>", suffix: "</$tag>" }
+        }
+        if req.name == "times" {
+            let count: u64 = match req.param_value(0u64) {
+                .Some(.Int(k)) if k >= 0i64 => k.to_u64(),
+                _ => 0u64,
+            }
+            return .RepeatBody { count }
+        }
+        .NotFound
+    }
+}
+
+priv layer MissingHookHelpers: HelperProvider {
+    fn has_helper(name: str) -> bool {
+        name == "helperMissing" || name == "blockHelperMissing"
+    }
+    fn call_helper(req: HelperCall) -> HelperOutcome fails { Error } {
+        if req.is_block {
+            return .Text { text: "block-missing:${req.name}", raw: true }
+        }
+        .Text { text: "missing:${req.name}", raw: true }
+    }
+}
+
+test "partials, partial blocks, inline partials, and context hashing" {
+    let hbs = Registry.new()
+    hbs.register_template_string("t0", "{{> t1}}")?
+    hbs.register_template_string("t1", "{{this}}")?
+    hbs.register_template_string("t2", "{{#> t99}}not there{{/t99}}")?
+    hbs.register_template_string("t3", "{{#*inline \"t31\"}}{{this}}{{/inline}}{{> t31}}")?
+    hbs.register_template_string("t4", "{{#> t5}}{{#*inline \"nav\"}}navbar{{/inline}}{{/t5}}")?
+    hbs.register_template_string("t5", "include {{> nav}}")?
+    hbs.register_template_string("t6", "{{> t1 a}}")?
+    hbs.register_template_string("t7", "{{#*inline \"t71\"}}{{a}}{{/inline}}{{> t71 a=\"world\"}}")?
+    hbs.register_template_string("t8", "{{a}}")?
+    hbs.register_template_string("t9", "{{> t8 a=2}}")?
+
+    assert hbs.render("t0", .Int(1i64))? == "1"
+    assert hbs.render("t2", .Int(1i64))? == "not there"
+    assert hbs.render("t3", .Int(1i64))? == "1"
+    assert hbs.render("t4", .Int(1i64))? == "include navbar"
+    assert hbs.render_json("t6", "{\"a\":\"2\"}")? == "2"
+    assert hbs.render("t7", .Int(1i64))? == "world"
+    assert hbs.render("t9", .Int(1i64))? == "2"
+
+    // Partial block `@partial-block` & nested partial blocks
+    hbs.register_template_string("pb0", "hello {{> @partial-block}}")?
+    hbs.register_template_string("pb1", "{{#> pb0}}inner {{this}}{{/pb0}}")?
+    assert hbs.render("pb1", .Bool(true))? == "hello inner true"
+
+    hbs.register_template_string("outer", "<outer>{{> @partial-block }}</outer>")?
+    hbs.register_template_string("mid", "{{#> outer }}<inner>{{> @partial-block }}</inner>{{/ outer }}")?
+    assert hbs.render_template("{{#> mid }}Hello{{/ mid }}", .Null)? == "<outer><inner>Hello</inner></outer>"
+
+    // Repeated partial inclusion (issue #143) & hash scope isolation
+    hbs.register_template_string("two", "--- two ---")?
+    assert hbs.render_template("one{{> two }}three{{> two }}", .Bool(true))? == "one--- two ---three--- two ---"
+    hbs.register_template_string("p_a", "{{a}}")?
+    assert hbs.render_template("In: {{> p_a a=2}} Out: {{a}}", .Bool(true))? == "In: 2 Out: "
+
+    // Both context param and hash
+    hbs.register_template_string("both", "Lets test {{name}} and {{root_name}}")?
+    assert hbs.render_template_json(
+        "This is a test. {{> both this name=\"fred\" }}",
+        "{\"root_name\":\"tom\"}",
+    )? == "This is a test. Lets test fred and tom"
+
+    // Nested partial scope inside each
+    assert hbs.render_template_json(
+        "{{#*inline \"pp\"}}{{a}} {{b}}{{/inline}}{{#each c}}{{> pp a=2}}{{/each}}",
+        "{\"c\":[{\"b\":true},{\"b\":false}]}",
+    )? == "2 true2 false"
+}
+
+test "self inclusion error and missing partial errors" {
+    let hbs = Registry.new()
+    hbs.register_template_string("t0", "hello {{> t1}} {{> t0}}")?
+    hbs.register_template_string("t1", "some template")?
+    let self_err: Result<str, Error> = try { hbs.render("t0", .Bool(true))? }
+    assert self_err is .Err(Error { kind: .CannotIncludeSelf, .. })
+
+    let miss_p: Result<str, Error> = try { hbs.render_template("{{> nope}}", .Null)? }
+    assert miss_p is .Err(Error { kind: .PartialNotFound, .. })
+
+    let miss_pb: Result<str, Error> = try { hbs.render_template("{{> @partial-block}}", .Null)? }
+    assert miss_pb is .Err(Error { kind: .PartialBlockNotFound, .. })
+
+    // Fallback on `{{#> @partial-block}}` when no partial block is active
+    assert hbs.render_template("{{#> @partial-block}}fallback{{/ @partial-block}}", .Null)? == "fallback"
+}
+
+test "scoped inline partial does not leak (tests/scoped_inline.rs)" {
+    let hbs = Registry.new()
+    hbs.register_partial("test_partial", "{{#>nested_partial}}Inner Content{{/nested_partial}}")?
+    let tpl: str = "{{>test_partial}}\n\n{{#>test_partial}}\n{{#*inline \"nested_partial\"}}Overwrite{{/inline}}\n{{/test_partial}}\n\n{{>test_partial}}"
+    assert hbs.render_template(tpl, .Null)? == "Inner Content\nOverwrite\nInner Content"
+}
+
+test "issue 756: @key/@index/@first/@last inherited across partials" {
+    let hbs = Registry.new()
+    hbs.register_template_string("pk", "{{@key}}: {{this}}\n")?
+    assert hbs.render_template_json("{{#each this}}{{> pk}}{{/each}}", "{\"foo\":\"bar\"}")? == "foo: bar\n"
+
+    hbs.register_template_string("pi", "{{@index}}: {{this}}\n")?
+    assert hbs.render_template_json("{{#each this}}{{> pi}}{{/each}}", "[\"bar\"]")? == "0: bar\n"
+
+    hbs.register_template_string("pfl", "[{{@first}}/{{@last}}/{{@index}}]")?
+    assert hbs.render_template_json("{{#each this}}{{> pfl}}{{/each}}", "[\"a\",\"b\",\"c\"]")? == "[true/false/0][false/false/1][false/true/2]"
+
+    hbs.register_template_string("pk_only", "{{@key}}")?
+    assert hbs.render_template_json("{{#each this}}{{> pk_only myvar=\"x\"}}{{/each}}", "{\"foo\":\"bar\"}")? == "foo"
+
+    hbs.register_template_string("inner_each", "{{#each this}}{{@key}}={{this}};{{/each}}")?
+    assert hbs.render_template_json(
+        "{{#each this}}{{> inner_each}}{{/each}}",
+        "{\"outer\":{\"inner_a\":1,\"inner_b\":2}}",
+    )? == "inner_a=1;inner_b=2;"
+
+    hbs.register_template_string("p2", "{{@key}}")?
+    hbs.register_template_string("p1", "{{> p2}}")?
+    assert hbs.render_template_json("{{#each this}}{{> p1}}{{/each}}", "{\"foo\":\"bar\"}")? == "foo"
+
+    hbs.register_template_string("pk_this", "{{@key}}:{{this}}")?
+    assert hbs.render("pk_this", .String("hello"))? == ":hello"
+}
+
+test "dynamic partials, subexpressions, and custom HelperProvider" {
+    let hbs = Registry.new()
+    hbs.register_template_string("two", "Lets test {{name}}")?
+    hbs.register_template_string("t1", "<outer>{{> @partial-block }}</outer>")?
+    hbs.register_template_string("t2", "{{#> (x 'foo') }}<inner>{{> @partial-block }}</inner>{{/}}")?
+
+    // Dynamic partial via built-in lookup
+    hbs.register_template_string("p_a", "A:{{v}}")?
+    hbs.register_template_string("p_b", "B:{{v}}")?
+    assert hbs.render_template_json(
+        "{{#each names}}{{> (lookup ../names @index) v=@index}}|{{/each}}",
+        "{\"names\":[\"p_a\",\"p_b\"]}",
+    )? == "A:0|B:1|"
+
+    provide { CustomSuiteHelpers } {
+        assert hbs.render_template_with_helpers("This is a test. {{> (x @root) name=\"fred\" }}", .Int(0i64))? == "This is a test. Lets test fred"
+        assert hbs.render_template_with_helpers("{{ lookup (myhelper) \"a\" }}", .Null)? == "1"
+        assert hbs.render_template_json_with_helpers("{{format (format a)}}", "{\"a\":\"123\"}")? == "123"
+        assert hbs.render_template_with_helpers("Output: {{echo \"Mozilla Firefox\" \"Google Chrome\"}}", .Null)? == "Output: Mozilla Firefox, Google Chrome"
+        assert hbs.render_template_with_helpers("{{#bold}}hi{{/bold}}", .Null)? == "<b>hi</b>"
+        assert hbs.render_template_with_helpers("{{#bold tag=\"strong\"}}hi{{/bold}}", .Null)? == "<strong>hi</strong>"
+        assert hbs.render_template_with_helpers("{{#times 3}}[{{@index}}]{{/times}}", .Null)? == "[0][1][2]"
+        assert hbs.render_template_json_with_helpers("{{replace h}}", "{\"h\":\"some\\npath\"}")? == "some&lt;br/&gt;path"
+        assert hbs.render_template_json_with_helpers("{{{replace h}}}", "{\"h\":\"some\\npath\"}")? == "some<br/>path"
+        assert hbs.render_template_with_helpers("{{replace \"some/path\" \"/\" \"\\\\ \" }}", .Null)? == "some\\ path"
+        assert hbs.render_template_with_helpers("{{replace 'some/path' '/' '\\\\ ' }}", .Null)? == "some\\ path"
+        assert hbs.render_template_with_helpers("{{echo \"double-quoted \\\\ 'with' \\\"nesting\\\"\"}}", .Null)? == "double-quoted \\ &#x27;with&#x27; &quot;nesting&quot;"
+        assert hbs.render_template_with_helpers("{{echo 'single-quoted \\\\ \\'with\\' \"nesting\"'}}", .Null)? == "single-quoted \\ &#x27;with&#x27; &quot;nesting&quot;"
+    }
+
+    // Dynamic partial block with `{{#> (y this)}}Hello{{/}} World`
+    let hbs_dpb = Registry.new()
+    hbs_dpb.register_template_string("t1", "<outer>{{> @partial-block }}</outer>")?
+    hbs_dpb.register_template_string("t2", "{{#> (y2 'foo') }}<inner>{{> @partial-block }}</inner>{{/}}")?
+    provide { DynamicPartialBlockHelpers } {
+        assert hbs_dpb.render_template_with_helpers("{{#> (y this) }}Hello{{/}} World", .Null)? == "<outer><inner>Hello</inner></outer> World"
+    }
+}
+
+priv layer DynamicPartialBlockHelpers: HelperProvider {
+    fn has_helper(name: str) -> bool { name == "y" || name == "y2" }
+    fn call_helper(req: HelperCall) -> HelperOutcome fails { Error } {
+        if req.name == "y" { return .Text { text: "t2", raw: false } }
+        if req.name == "y2" { return .Text { text: "t1", raw: false } }
+        .NotFound
+    }
+}
+
+test "subexpression errors, strict mode, and missing helper hooks" {
+    let hbs = Registry.new()
+    let data = Value.parse_json("{\"a\":1,\"b\":0,\"c\":2}")?
+    assert hbs.render_template("{{#if (gt a b)}}Success{{else}}Failed{{/if}}", data)? == "Success"
+    assert hbs.render_template("{{#if (gt a c)}}Success{{else}}Failed{{/if}}", data)? == "Failed"
+    assert hbs.render_template("{{#if (not (gt a c))}}Success{{else}}Failed{{/if}}", data)? == "Success"
+
+    let no_arg: Result<str, Error> = try { hbs.render_template("{{#if (not)}}S{{else}}F{{/if}}", data)? }
+    assert no_arg is .Err(Error { kind: .MissingParam, .. })
+
+    let bad_path: Result<str, Error> = try { hbs.render_template("{{x[]@this}}", .Array([]))? }
+    assert bad_path is .Err(Error { kind: .HelperNotFound, .. })
+
+    let strict_hbs = Registry.new()
+    strict_hbs.set_strict_mode(true)
+    assert strict_hbs.render_template("{{#if (eq a 1)}}Success{{else}}Failed{{/if}}", data)? == "Success"
+    let strict_miss: Result<str, Error> = try { strict_hbs.render_template("{{#if (eq z 1)}}S{{else}}F{{/if}}", data)? }
+    assert strict_miss is .Err(_)
+
+    // helperMissing / blockHelperMissing hooks
+    provide { MissingHookHelpers } {
+        assert hbs.render_template_with_helpers("{{[no such] ''}}", .Null)? == "missing:no such"
+        assert hbs.render_template_with_helpers("{{[no such]}}", .Null)? == "missing:no such"
+        assert hbs.render_template_with_helpers("{{#unknownBlock}}body{{/unknownBlock}}", .Null)? == "block-missing:unknownBlock"
+    }
+}
+
+test "registry lifecycle, dev_mode, recursive_lookup, and recursion limit" {
+    let r = Registry.new()
+    r.set_dev_mode(true)
+    assert r.dev_mode()
+    r.register_template_string("idx", "<h1>{{title}}</h1>")?
+    assert r.has_template("idx")
+    assert r.template_count() == 1u64
+    assert r.render_json("idx", "{\"title\":\"v1\"}")? == "<h1>v1</h1>"
+    r.register_template_string("idx", "<h2>{{title}}</h2>")?
+    assert r.render_json("idx", "{\"title\":\"v2\"}")? == "<h2>v2</h2>"
+    assert r.unregister_template("idx")
+    assert !r.has_template("idx")
+    r.register_template("c", compile("hello")?)
+    assert r.template_count() == 1u64
+    r.clear_templates()
+    assert r.template_count() == 0u64
+
+    // Recursive lookup
+    let rec = Registry.new()
+    rec.set_recursive_lookup(true)
+    assert rec.render_template_json(
+        "{{#each items}}{{top}}-{{name}};{{/each}}",
+        "{\"top\":\"T\",\"items\":[{\"name\":\"a\"},{\"name\":\"b\"}]}",
+    )? == "T-a;T-b;"
+
+    // Mutual recursion guard
+    let guarded = Registry.new()
+    guarded.set_max_recursion_depth(8u64)
+    guarded.register_template_string("a", "{{> b}}")?
+    guarded.register_template_string("b", "{{> a}}")?
+    let rec_err: Result<str, Error> = try { guarded.render("a", .Null)? }
+    assert rec_err is .Err(Error { kind: .RecursionLimit, .. })
+}
+
+test "partial advanced: up_to_partial_level, issue #495, multiline indent, prevent_indent, nested partial blocks" {
+    // test_up_to_partial_level
+    let hbs = Registry.new()
+    hbs.register_template_string("outer", "{{>inner name=\"fruit:\" vegetables=fruits}}")?
+    hbs.register_template_string("inner", "{{#each vegetables}}{{../name}} {{this}},{{/each}}")?
+    assert hbs.render_json("outer", "{\"fruits\":[\"carrot\",\"tomato\"]}")? == "fruit: carrot,fruit: tomato,"
+
+    // line_stripping_with_inline_and_partial
+    let tpl0: str = "{{#*inline \"foo\"}}foo\n{{/inline}}\n{{> foo}}\n{{> foo}}\n{{> foo}}"
+    let tpl1: str = "{{#*inline \"foo\"}}foo{{/inline}}\n{{> foo}}\n{{> foo}}\n{{> foo}}"
+    assert hbs.render_template(tpl0, .Null)? == "foo\nfoo\nfoo\n"
+    assert hbs.render_template(tpl1, .Null)? == "\nfoofoofoo"
+
+    // test_partial_indent & test_partial_prevent_indent
+    let ind_outer: str = "                {{> inner inner_solo}}\n\n{{#each inners}}\n                {{> inner}}\n{{/each}}\n\n        {{#each inners}}\n        {{> inner}}\n        {{/each}}\n"
+    let ind_inner: str = "name: {{name}}\n"
+    let ind_data: str = "{\"inner_solo\":{\"name\":\"inner_solo\"},\"inners\":[{\"name\":\"hello\"},{\"name\":\"there\"}]}"
+    let ind_exp: str = "                name: inner_solo\n\n                name: hello\n                name: there\n\n        name: hello\n        name: there\n"
+    let r_ind = Registry.new()
+    r_ind.register_template_string("inner", ind_inner)?
+    r_ind.register_template_string("outer", ind_outer)?
+    assert r_ind.render_json("outer", ind_data)? == ind_exp
+
+    let r_prev = Registry.new()
+    r_prev.set_prevent_indent(true)
+    r_prev.register_template_string("inner", ind_inner)?
+    r_prev.register_template_string("outer", ind_outer)?
+    assert r_prev.render_json("outer", ind_data)? == ind_exp
+
+    // test_nested_partials (partial calling itself via partial block)
+    let r_np = Registry.new()
+    r_np.register_template_string("partial", "{{> @partial-block}}")?
+    r_np.register_template_string("index", "{{#>partial}}\n    Yo\n    {{#>partial}}\n    Yo 2\n    {{/partial}}\n{{/partial}}")?
+    assert r_np.render("index", .Null)? == "    Yo\n    Yo 2\n"
+
+    // test_partial_context_issue_495
+    let r495 = Registry.new()
+    r495.register_template_string("t1", "{{~#*inline \"displayName\"~}}\nTemplate:{{name}}\n{{/inline}}\n{{#each data as |name|}}\nName:{{name}}\n{{>displayName name=\"aaaa\"}}\n{{/each}}")?
+    r495.register_template_string("t2", "{{~#*inline \"displayName\"~}}\nTemplate:{{this}}\n{{/inline}}\n{{#each data as |name|}}\nName:{{name}}\n{{>displayName}}\n{{/each}}")?
+    let d495: str = "{\"data\":[\"hudel\",\"test\"]}"
+    assert r495.render_json("t1", d495)? == "Name:hudel\nTemplate:aaaa\nName:test\nTemplate:aaaa\n"
+    assert r495.render_json("t2", d495)? == "Name:hudel\nTemplate:hudel\nName:test\nTemplate:test\n"
+
+    // test_multiline_partial_indent
+    let r_ml = Registry.new()
+    assert r_ml.render_template(
+        "{{#*inline \"thepartial\"}}\n  inner first line\n  inner second line\n{{/inline}}\n  {{> thepartial}}\nouter third line",
+        .Null,
+    )? == "    inner first line\n    inner second line\nouter third line"
+    assert r_ml.render_template(
+        "{{#*inline \"thepartial\"}}inner first line\ninner second line\n{{/inline}}\n  {{> thepartial}}\nouter third line",
+        .Null,
+    )? == "  inner first line\n  inner second line\nouter third line"
+
+    // test_empty_lines_472
+    let routes_data: str = "{\"routes\":[{\"handler\":\"__hello_handler\",\"file_path\":\"./hello.js\"},{\"handler\":\"__world_index_handler\",\"file_path\":\"./world/index.js\"}]}"
+    let rt1: str = "{{#each routes}}\nimport { default as {{this.handler}} } from '{{this.file_path}}'\n{{/each}}\n\naddEventListener('fetch', fn)"
+    let re1: str = "import { default as __hello_handler } from './hello.js'\nimport { default as __world_index_handler } from './world/index.js'\n\naddEventListener('fetch', fn)"
+    assert hbs.render_template_json(rt1, routes_data)? == re1
+}
