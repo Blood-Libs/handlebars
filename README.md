@@ -1,7 +1,7 @@
 # handlebars (Blood)
 
 <!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/handlebars@v0.1.0` · Pure Blood (`caps: []`, `0 unsafe`, native LLVM + freestanding `wasm32-unknown-unknown`).
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/handlebars@v0.1.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
 <!-- blood-libs:install:end -->
 
 Pure-Blood Handlebars & Mustache template engine ported from Rust's [`sunng87/handlebars-rust`](https://github.com/sunng87/handlebars-rust) (`6.4.4`, commit `564102be17b8c9b114e91259ce8a5f694f6a0f30`) for **Blood `v0.0.26`**.
@@ -175,6 +175,27 @@ blood lint
 ```
 
 ---
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `serde_json` 1 using identical fixtures, identical FNV-1a 64-bit output checksums (`4189531443330316802`), ABBA interleaving, and `5×` liveness gates. Full harness and all 100 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 32-handlebars Benchmark Workload (Template Compile + JSON Parse + Full HTML Render)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.182 ms/call | 0.311 ms/call | **Blood 1.70× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 2160 KiB | 2556 KiB | -15% |
+| **Native ELF binary** (stripped release) | 449.8 KiB | 782.4 KiB | -43% |
+| **Release build time** (cold) | 3.4s | 11.4s | 3.4× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.390 ms/call | 0.456 ms/call | **Blood 1.17× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 326.4 KiB / **116.1 KiB** | 479.3 KiB / 147.0 KiB | -21% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 240.7 KiB / **98.8 KiB** | 265.6 KiB / 100.9 KiB | -2% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=40 executed=40 passed=40 failed=0 skipped=0 refused=0` (1.78s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 1.70× faster natively** (`0.182 ms` vs `0.311 ms`) and **Blood is 1.17× faster in WASM32** (-2% `Oz` gz), with `0 unsafe`, `caps: []`, -43% native ELF, and -15% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
 
 ## License & Attribution
 
