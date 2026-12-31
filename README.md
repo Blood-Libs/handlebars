@@ -1,5 +1,7 @@
 # handlebars (Blood)
 
+[![BloodPkg](https://bloodpkg.org/badge/blood-libs/handlebars.svg)](https://bloodpkg.org/pkg/blood-libs/handlebars/)
+
 <!-- blood-libs:install:start -->
 > **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/handlebars@v0.1.0` · Pure Blood (`caps: []`, `0 unsafe`, native LLVM + freestanding `wasm32-unknown-unknown`).
 <!-- blood-libs:install:end -->
